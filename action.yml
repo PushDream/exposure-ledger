@@ -1,0 +1,78 @@
+name: Exposure Ledger
+description: Rank known vulnerabilities in deployed services by real exposure and write SARIF for code scanning
+branding:
+  icon: shield
+  color: orange
+
+inputs:
+  inventory:
+    description: Path to the inventory JSON file, relative to the repository root
+    required: true
+  sarif:
+    description: Where to write the SARIF file for github/codeql-action/upload-sarif
+    default: exposure-ledger.sarif
+  report:
+    description: Where to write the JSON report (keep it as an artifact to compare runs)
+    default: exposure-ledger.json
+  previous:
+    description: A JSON report from an earlier run, to show what changed and carry first-seen dates
+    default: ""
+  evidence:
+    description: Saved evidence from "ledger.py sync"; when empty the run fetches OSV, CISA KEV and FIRST EPSS
+    default: ""
+  check-exposure:
+    description: Look up public DNS and Shodan InternetDB for each endpoint ("true" or "false")
+    default: "false"
+  surface:
+    description: Add the attack-surface check from the inventory's "surface" section ("true" or "false")
+    default: "false"
+  fail-on:
+    description: Fail the step when an open item reaches this priority (urgent, high, review or low); empty never fails
+    default: ""
+  require-complete:
+    description: Fail the step (exit 4) when evidence is incomplete ("true" or "false")
+    default: "false"
+  python-version:
+    description: Python version to set up (3.11 or newer)
+    default: "3.12"
+
+outputs:
+  sarif:
+    description: Path of the SARIF file
+    value: ${{ steps.ledger.outputs.sarif }}
+  report:
+    description: Path of the JSON report
+    value: ${{ steps.ledger.outputs.report }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      with:
+        python-version: ${{ inputs.python-version }}
+    - id: ledger
+      shell: bash
+      env:
+        LEDGER: ${{ github.action_path }}/ledger.py
+        INVENTORY: ${{ inputs.inventory }}
+        SARIF: ${{ inputs.sarif }}
+        REPORT: ${{ inputs.report }}
+        PREVIOUS: ${{ inputs.previous }}
+        EVIDENCE: ${{ inputs.evidence }}
+        CHECK_EXPOSURE: ${{ inputs.check-exposure }}
+        SURFACE: ${{ inputs.surface }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        REQUIRE_COMPLETE: ${{ inputs.require-complete }}
+      run: |
+        set -euo pipefail
+        args=(audit --inventory "$INVENTORY" --sarif "$SARIF" --out "$REPORT")
+        if [ -n "$EVIDENCE" ]; then args+=(--evidence "$EVIDENCE"); else args+=(--sync); fi
+        if [ -n "$PREVIOUS" ]; then args+=(--previous "$PREVIOUS"); fi
+        # A hosted runner is outside your network, so its HTTP responses can confirm public reachability.
+        if [ "$CHECK_EXPOSURE" = "true" ]; then args+=(--check-exposure --vantage external); fi
+        if [ "$SURFACE" = "true" ]; then args+=(--surface); fi
+        if [ -n "$FAIL_ON" ]; then args+=(--fail-on "$FAIL_ON"); fi
+        if [ "$REQUIRE_COMPLETE" = "true" ]; then args+=(--require-complete); fi
+        echo "sarif=$SARIF" >> "$GITHUB_OUTPUT"
+        echo "report=$REPORT" >> "$GITHUB_OUTPUT"
+        python "$LEDGER" "${args[@]}"

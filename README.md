@@ -52,6 +52,7 @@ Use `--html FILE` on `audit` or `report` to create the browser view directly. Ad
 - **Maps the attack surface from public sources.** Hostnames from certificate logs and ports Shodan has reported on your addresses are compared with the inventory, so forgotten subdomains and unexpected open ports become findings. Nothing connects to your hosts.
 - **Tracks time to fix.** Every finding keeps its first-seen date across releases and upgrades. Deadlines per priority (7, 30 and 90 days by default) produce an alert once when passed, and a fix log reports median days to fix.
 - **One finding per vulnerability.** GitHub, PyPI, Debian and NVD identifiers for the same CVE are merged. A Debian security notice that bundles several CVEs is shown as "fixed together in" each one.
+- **Reports to GitHub code scanning.** `--sarif FILE` writes SARIF 2.1.0, and the repository is a GitHub Action, so findings appear in the Security tab with the ledger's priority, reason and fix.
 
 ## Configure an inventory by hand
 
@@ -113,6 +114,8 @@ Every entry needs a `url`, an SBOM or a source. Top-level `accepted` holds accep
 | `discover --zone Z --records FILE` | None | Compares a Route 53 or Cloudflare DNS export with the inventory to find hosts nobody tracks. |
 | `surface [--inventory FILE] --zone Z --address auto` | crt.sh, Cert Spotter, Cloudflare/Google DNS, Shodan InternetDB | Attack surface from public sources, without SBOMs. `audit` and `watch` take `--surface` to include it. |
 | `watch INVENTORY --state DIR` | As audit, plus your alert channel | A scheduled run that alerts only on change. |
+
+`audit`, `report` and `surface` take `--sarif FILE` to write the same results as SARIF 2.1.0 (see [GitHub Actions and code scanning](#github-actions-and-code-scanning)).
 
 `audit` and `watch` take `--vantage internal|external` to record where the run came from. `--refresh-sbom` regenerates SBOMs before an audit; `watch` regenerates them by default (`--no-refresh-sbom` turns that off).
 
@@ -206,7 +209,7 @@ Shodan's observations can be days or weeks old, so a finding says "Shodan report
 ```json
 "accepted": [
   {"service": "home-page", "id": "hsts", "reason": "GitHub Pages cannot send an HSTS header",
-   "by": "owusu", "expires": "2027-05-31"},
+   "by": "web-team", "expires": "2027-05-31"},
   {"service": "worker", "id": "CVE-2024-35195", "package": "pkg:pypi/requests", "status": "not_affected",
    "justification": "code_not_reachable", "reason": "We never pass verify=False", "by": "payments", "expires": "2027-02-28"}
 ]
@@ -248,11 +251,69 @@ The first run sends a baseline including unaccepted endpoint and exposure checks
 
 To prove external reachability, run the same inventory from outside your network, for example a scheduled GitHub Actions job with `--vantage external`.
 
+## GitHub Actions and code scanning
+
+The repository is a composite action. It sets up Python, runs `audit` on your inventory and writes SARIF and a JSON report. Upload the SARIF with GitHub's own action:
+
+```yaml
+name: Exposure Ledger
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 6 * * *"   # daily, so new advisories show up without a code change
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write   # upload-sarif
+
+jobs:
+  ledger:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - id: ledger
+        uses: PushDream/exposure-ledger@main   # pin a release tag or commit SHA once there is one
+        with:
+          inventory: deploy/inventory.json
+          check-exposure: "true"   # the hosted runner is an external vantage
+          fail-on: urgent
+      - uses: github/codeql-action/upload-sarif@v4
+        if: always() && hashFiles('exposure-ledger.sarif') != ''
+        with:
+          sarif_file: exposure-ledger.sarif
+          category: exposure-ledger
+```
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `inventory` | required | Inventory file, relative to the repository root |
+| `sarif`, `report` | `exposure-ledger.sarif`, `exposure-ledger.json` | Output paths |
+| `evidence` | empty | Saved `sync` evidence; empty fetches OSV, CISA KEV and FIRST EPSS |
+| `previous` | empty | An earlier JSON report, for changes and first-seen dates |
+| `check-exposure`, `surface` | `false` | Add the exposure check (as an external vantage) or the attack-surface check |
+| `fail-on`, `require-complete` | empty, `false` | Exit 3 at that priority, exit 4 for incomplete evidence |
+| `python-version` | `3.12` | Python to set up |
+
+How the SARIF reads:
+
+- Each open finding is a result whose rule is the advisory. Level follows the ledger's priority: urgent and high are errors, review is a warning, low is a note. The rule's `security-severity`, which GitHub shows as the alert severity, comes from the highest priority the advisory reached.
+- Results point at the service's line in the inventory, because that is where the service and its exposure are declared.
+- The fingerprint is the service, the package without its version, and the advisory, so an upgrade that is still affected keeps the same alert, and the alert closes when the finding is gone.
+- Accepted findings and checks are included with a suppression that carries the reason, who decided and the review date.
+- Failing endpoint, exposure and attack-surface checks are results too. Coverage gaps become run notifications rather than silent passes.
+
+GitHub code scanning is free for public repositories and needs GitHub Advanced Security for private ones; other SARIF readers work either way. The action does not install Trivy or Syft. Commit the SBOMs your build produces and name them with `sbom`, or install a generator yourself in an earlier step and pin it to a commit SHA.
+
 ## Coverage
 
 - **Language packages:** npm, PyPI, Maven, Go, NuGet, RubyGems, Cargo, Composer, Hex, Pub and Swift. Package URL qualifiers such as `?type=jar` are accepted.
-- **Linux distributions:** Debian, Ubuntu and Alpine packages, looked up by source package and release from Trivy or Syft SBOMs.
-- **Not covered:** RPM-based distributions, CocoaPods, Conan and GitHub Actions. These appear in the report as a single coverage line per reason, with examples, instead of silently passing.
+- **Linux distributions:** Debian, Ubuntu, Alpine, Wolfi and Chainguard packages, looked up by source package (and release, where the distribution has releases), and Rocky Linux and AlmaLinux packages, looked up by installed RPM and major release. Trivy and Syft SBOMs both work.
+  - RPM versions are ordered with rpm's own rules, including epochs, `~` and `^`. Rocky and Alma advisories carry Red Hat's rating in their title ("Important: openssl security update"), which sets the severity when there is no CVSS score.
+  - Those advisories list binary RPMs, so a fix in one source package shows once per installed RPM (glibc, glibc-common, glibc-minimal-langpack); one `dnf upgrade` clears them together.
+  - A Wolfi or Chainguard image that has only an origin package's subpackages is checked against advisories that apply to subpackages. Chainguard marks the others as affecting the origin package only.
+- **Not covered:** Red Hat Enterprise Linux (OSV files its advisories by product stream, which an SBOM does not record), Amazon Linux, SUSE, CocoaPods, Conan and GitHub Actions. These appear in the report as a single coverage line per reason, with examples, instead of silently passing.
 
 The dependency path shows one shortest declared route from the SBOM root when the graph supplies one.
 
@@ -287,3 +348,7 @@ python3 benchmarks/compare_osv.py --scanner /path/to/osv-scanner
 The first command runs ten offline release sequences with declared expected findings, transitions, fix targets and resolution alerts, plus three regression cases covering strict CI exits, version-scoped waivers during missing lookups, and first-run alerts. They cover an incomplete patch, a reintroduced vulnerability, missing advisory evidence, incomplete inventory, a pending rollout, and a stale runtime observation. The missing-lookup case contains two known affected findings whose status cannot be refreshed. They remain pending.
 
 The second command queries live OSV data with Ledger and OSV-Scanner and compares per-package advisory IDs using the same CycloneDX inputs. The recorded run with OSV-Scanner 2.7.1 agreed on all 27 package-version/advisory matches across eight package versions in npm, PyPI, Maven and Cargo, including one version with zero matches. Both tools consume OSV data. Agreement measures ingestion and matching on this sample. Updated advisories may change the count. [Recorded results](benchmarks/osv-comparison.json)
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE). To report a security problem in the ledger itself, see [SECURITY.md](SECURITY.md).

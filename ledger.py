@@ -11,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import time
@@ -27,6 +28,7 @@ import notify
 import packages
 import onboarding
 import report_html
+import sarif
 import sbomgen
 import scoring
 import surface
@@ -149,6 +151,12 @@ def read_bom(raw):
                 bom_refs.setdefault(key, []).append(component["bom-ref"])
         elif reason and not is_root:  # the SBOM's own subject is not a dependency
             unassessed.setdefault(reason, []).append(component.get("name") or purl or "(unnamed)")
+    # A Wolfi origin package that is installed covers what its subpackages would be looked up for.
+    merged = {k: origin for k in keys if (origin := packages.origin_key(k)) != k and origin in keys}
+    keys -= set(merged)
+    purl_keys = {purl: merged.get(key, key) for purl, key in purl_keys.items()}
+    for key, origin in merged.items():
+        bom_refs.setdefault(origin, []).extend(bom_refs.pop(key, []))
     by_purl = dependency_paths(bom, refs)
     paths = {}
     for purl, key in purl_keys.items():
@@ -285,6 +293,10 @@ def trim(vuln, key):
     label = (vuln.get("database_specific") or {}).get("severity")
     if isinstance(label, str):
         record["database_severity"] = label
+    elif packages.version_scheme(key) == "rpm":  # Rocky and Alma carry Red Hat's rating in the title
+        rated = re.match(r"(Critical|Important|Moderate|Low): ", record.get("summary") or "")
+        if rated:
+            record["database_severity"] = rated[1].lower()
     if is_malicious(vuln):
         record["malicious"] = True
     # Keep package-specific boundaries for offline evaluation of a combined upgrade.
@@ -300,7 +312,7 @@ def lookup(key):
     while True:
         page = fetch(OSV, query)
         for vuln in page.get("vulns", []):
-            if not vuln.get("withdrawn"):
+            if not vuln.get("withdrawn") and packages.applies(vuln, key):
                 rows[vuln["id"]] = trim(vuln, key)
         token = page.get("next_page_token")
         if not token:
@@ -983,6 +995,9 @@ def main():
     capture.add_argument("--out", type=Path, required=True)
     for cmd in (demo, audit, run_cmd, show):
         cmd.add_argument("--html", type=Path, metavar="FILE", help="write a standalone browser report")
+    for cmd in (audit, run_cmd, surface_cmd):
+        cmd.add_argument("--sarif", type=Path, metavar="FILE",
+                         help="write SARIF 2.1.0 for GitHub code scanning; results point at the inventory")
     args = parser.parse_args()
     if args.command == "start":
         return start_interface(not args.no_browser)
@@ -1059,12 +1074,16 @@ def main():
     if args.command == "surface":
         data = read(args.inventory) if args.inventory else {}
         inputs = {p.resolve() for p in (args.inventory, args.previous) if p}
-        if args.out and args.out.resolve() in inputs:
+        if any(o and o.resolve() in inputs for o in (args.out, args.sarif)):
             raise ValueError("output would overwrite an input file")
+        if args.out and args.sarif and args.out.resolve() == args.sarif.resolve():
+            raise ValueError("--out and --sarif name the same file")
         report = surface_run(args.inventory, data, surface_settings(data, args.zone, args.address),
                              read(args.previous) if args.previous else None)
         if args.out:
             save(args.out, report)
+        if args.sarif:
+            save(args.sarif, sarif.document(report, args.inventory))
         display(report)
         return gate(report, args.fail_on, args.require_complete)
 
@@ -1085,6 +1104,10 @@ def main():
         protected = inputs + ([args.out] if args.out else [])
         if args.html.resolve() in {p.resolve() for p in protected}:
             raise ValueError("HTML output would overwrite an input or JSON output")
+    if getattr(args, "sarif", None):
+        protected = inputs + [p for p in (getattr(args, "out", None), getattr(args, "html", None)) if p]
+        if args.sarif.resolve() in {p.resolve() for p in protected}:
+            raise ValueError("SARIF output would overwrite an input or another output")
     sbom_errors = {}
     if getattr(args, "refresh_sbom", False) and inventory_path:
         sbom_errors = sbomgen.generate_all(inventory_path, read(inventory_path), args.tool, preserve_bound=True)
@@ -1107,6 +1130,8 @@ def main():
                                  sbom_errors=sbom_errors, surface_config=settings, inspect_page=args.inspect_page)
     if args.out:
         save(args.out, report)
+    if args.sarif:
+        save(args.sarif, sarif.document(report, inventory_path))
     if args.html:
         write_html(args.html, report)
     else:

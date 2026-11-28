@@ -118,7 +118,7 @@ def group(records):
     return sorted(result, key=lambda g: sorted(r["id"] for r in g[0]))
 
 
-# Version ordering. Exact for Debian/Ubuntu (dpkg rules); a careful heuristic elsewhere.
+# Version ordering. Exact for Debian/Ubuntu (dpkg rules) and RPM (rpmvercmp); a careful heuristic elsewhere.
 _PRE = {"dev": 0, "snapshot": 0, "alpha": 1, "beta": 2, "milestone": 3, "pre": 4, "preview": 4, "rc": 5, "cr": 5}
 _PRE_LETTERS = {"a": 1, "b": 2, "m": 3, "c": 5}
 _FINAL = {"final", "ga", "release", "stable"}
@@ -202,6 +202,67 @@ def _dpkg(a, b):
     return _verrevcmp(ua, ub) or _verrevcmp(ra, rb)
 
 
+def _alnum(char):
+    return char.isascii() and char.isalnum()
+
+
+def _rpmvercmp(a, b):
+    """rpm's segment comparison: digits beat letters, ~ sorts before anything, ^ after the end."""
+    i = j = 0
+    while i < len(a) or j < len(b):
+        while i < len(a) and not _alnum(a[i]) and a[i] not in "~^":
+            i += 1
+        while j < len(b) and not _alnum(b[j]) and b[j] not in "~^":
+            j += 1
+        x, y = a[i:i + 1], b[j:j + 1]
+        if "~" in (x, y):
+            if x != y:
+                return -1 if x == "~" else 1
+            i, j = i + 1, j + 1
+            continue
+        if "^" in (x, y):
+            if not x or not y:
+                return -1 if not x else 1
+            if x != y:
+                return 1 if y == "^" else -1
+            i, j = i + 1, j + 1
+            continue
+        if not x or not y:
+            break
+        numeric = x.isdigit()
+        same = str.isdigit if numeric else str.isalpha
+        start_a, start_b = i, j
+        while i < len(a) and a[i].isascii() and same(a[i]):
+            i += 1
+        while j < len(b) and b[j].isascii() and same(b[j]):
+            j += 1
+        left, right = a[start_a:i], b[start_b:j]
+        if not right:  # segments of different kinds: a number is newer than letters
+            return 1 if numeric else -1
+        if numeric:
+            left, right = left.lstrip("0"), right.lstrip("0")
+            if len(left) != len(right):
+                return 1 if len(left) > len(right) else -1
+        if left != right:
+            return 1 if left > right else -1
+    if i >= len(a) and j >= len(b):
+        return 0
+    return 1 if i < len(a) else -1
+
+
+def _rpm(a, b):
+    """Compare epoch:version-release. A missing epoch is 0; a release is compared only when both have one."""
+    def split(value):
+        epoch, _, rest = value.partition(":") if ":" in value else ("0", "", value)
+        version, _, release = rest.rpartition("-") if "-" in rest else (rest, "", "")
+        return int(epoch) if epoch.isdigit() else 0, version, release
+
+    (ea, va, ra), (eb, vb, rb) = split(a), split(b)
+    if ea != eb:
+        return -1 if ea < eb else 1
+    return _rpmvercmp(va, vb) or (_rpmvercmp(ra, rb) if ra and rb else 0)
+
+
 _SEMVER = re.compile(r"v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
                      r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?")
 
@@ -217,8 +278,8 @@ def _semver_key(value):
 
 
 def compare(a, b, scheme=""):
-    if scheme == "debian":
-        result = _dpkg(a, b)
+    if scheme in {"debian", "rpm"}:
+        result = (_dpkg if scheme == "debian" else _rpm)(a, b)
         return (result > 0) - (result < 0)
     if scheme in {"semver", "npm", "golang", "cargo", "swift"}:
         left, right = _semver_key(a), _semver_key(b)

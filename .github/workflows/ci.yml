@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ["3.11", "3.12", "3.13", "3.14"]
+        include:
+          - os: macos-latest
+            python: "3.14"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -W error::ResourceWarning -m unittest -v
+
+  action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - id: ledger
+        uses: ./
+        with:
+          inventory: examples/inventory.json
+          evidence: examples/demo-evidence.json
+          sarif: demo.sarif
+          report: demo.json
+      - name: Check the SARIF output
+        env:
+          SARIF: ${{ steps.ledger.outputs.sarif }}
+        run: |
+          python - <<'EOF'
+          import json, os
+          run = json.load(open(os.environ["SARIF"]))["runs"][0]
+          rules = {r["id"] for r in run["tool"]["driver"]["rules"]}
+          assert run["results"], "no results"
+          assert all(r["ruleId"] in rules for r in run["results"])
+          assert all(r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "examples/inventory.json"
+                     for r in run["results"])
+          print(len(run["results"]), "results")
+          EOF
