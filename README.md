@@ -4,7 +4,34 @@ Find out which known vulnerabilities in your deployed services matter first, and
 
 Python 3.11 or newer. Standard library only. Reports, comparisons and VEX export work offline.
 
-What it does that dependency scanners usually don't:
+## Start here
+
+From the repository directory, run the offline demo:
+
+```sh
+python3 ledger.py demo
+```
+
+Open the HTML file at the printed path. The demo uses fictional data. You can search for a service, owner, package or advisory, filter by priority, and expand a finding to see its evidence. The file works offline.
+
+To check your own service, run the guided setup:
+
+```sh
+python3 ledger.py init
+```
+
+Enter the service URL and follow the prompts. A software bill of materials (SBOM) is optional for a web endpoint check. Setup saves your answers to `local/inventory.json` and prints the audit command. It leaves existing inventories intact.
+
+To convert a saved JSON report to HTML or choose where to save the demo:
+
+```sh
+python3 ledger.py show local/audit.json --html local/audit.html
+python3 ledger.py demo --html demo.html
+```
+
+Use `--html FILE` on `audit` or `report` to create the browser view directly. Add `--out FILE.json` to keep a snapshot for later comparisons. Both formats contain the service details in the report.
+
+## Features
 
 - **Checks exposure.** Public DNS and Shodan provide address-level evidence. An HTTP response from a public peer during an external run confirms the configured endpoint is reachable from that vantage. For a private-labelled service, that confirmation raises an urgent finding.
 - **Explains every priority.** For example: "high severity (CVSS 7.5), internet-facing; EPSS 31% chance of exploitation within 30 days".
@@ -16,7 +43,7 @@ What it does that dependency scanners usually don't:
 - **Tracks time to fix.** Every finding keeps its first-seen date across releases and upgrades. Deadlines per priority (7, 30 and 90 days by default) produce an alert once when passed, and a fix log reports median days to fix.
 - **One finding per vulnerability.** GitHub, PyPI, Debian and NVD identifiers for the same CVE are merged. A Debian security notice that bundles several CVEs is shown as "fixed together in" each one.
 
-## Quick start
+## Configure an inventory by hand
 
 Describe your services in `local/inventory.json`. A `source` (a project directory, relative to the inventory) or an `image` (a container image) lets the ledger create the SBOM with [Trivy](https://trivy.dev) or [Syft](https://github.com/anchore/syft). An existing CycloneDX JSON file can be given as `sbom` instead.
 
@@ -62,6 +89,8 @@ Every entry needs a `url`, an SBOM or a source. Top-level `accepted` holds accep
 
 | Command | Network | Does |
 | --- | --- | --- |
+| `demo [--html FILE]` | None | Create and explore a sample browser report. |
+| `init [--out FILE]` | None | Set up a service through interactive prompts. |
 | `bind --release-id ID --sbom FILE --out BUILD` | None | Bind a build’s immutable release ID to its SBOM bytes. |
 | `capture --service NAME --environment ENV --container NAME --out RUNTIME` | Configured Docker daemon | Record the image ID of a running container. |
 | `sbom INVENTORY` | Only to pull images you name | Generates SBOMs with Trivy (preferred) or Syft. `--tool` chooses. |

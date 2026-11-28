@@ -6,6 +6,7 @@ import concurrent.futures
 import contextlib
 import datetime as dt
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,8 @@ import endpoint
 import exposure
 import notify
 import packages
+import onboarding
+import report_html
 import sbomgen
 import scoring
 import surface
@@ -48,13 +51,13 @@ def read(path):
     return json.loads(Path(path).read_bytes())
 
 
-def save(path, data):
+@contextlib.contextmanager
+def atomic_output(path):
     path = Path(path)
-    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as f:
         temp = Path(f.name)
         try:
-            json.dump(data, f, indent=2, sort_keys=True, allow_nan=False)
-            f.write("\n")
+            yield f
             f.flush()
             os.fsync(f.fileno())
         except BaseException:
@@ -64,6 +67,21 @@ def save(path, data):
         temp.replace(path)
     finally:
         temp.unlink(missing_ok=True)
+
+
+def save(path, data):
+    with atomic_output(path) as f:
+        json.dump(data, f, indent=2, sort_keys=True, allow_nan=False)
+        f.write("\n")
+
+
+def write_html(path, report):
+    with contextlib.redirect_stdout(io.StringIO()) as text:
+        display(report, show_all=True)
+    document = report_html.render(report, text.getvalue())
+    with atomic_output(path) as f:
+        f.write(document)
+    print(f"Open the browser report: {path.resolve()}")
 
 
 def age_warning(value, days, label):
@@ -836,8 +854,16 @@ def watch(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Start with: python3 ledger.py demo")
+    if len(sys.argv) == 1:
+        print("Exposure Ledger\n\nTry an offline sample report:  python3 ledger.py demo"
+              "\nSet up your first service:      python3 ledger.py init"
+              "\nSee every command:              python3 ledger.py --help")
+        return
     subs = parser.add_subparsers(dest="command", required=True)
+    demo = subs.add_parser("demo", help="create an offline sample report you can open in a browser")
+    init = subs.add_parser("init", help="set up your first service interactively")
+    init.add_argument("--out", type=Path, default=Path("local/inventory.json"))
     sync = subs.add_parser("sync", help="send package IDs to OSV, CVE IDs to FIRST, and download CISA KEV")
     sync.add_argument("inventory", type=Path)
     sync.add_argument("--out", required=True, type=Path)
@@ -917,7 +943,22 @@ def main():
     for field in ("service", "environment", "container"):
         capture.add_argument("--" + field, required=True)
     capture.add_argument("--out", type=Path, required=True)
+    for cmd in (demo, audit, run_cmd, show):
+        cmd.add_argument("--html", type=Path, metavar="FILE", help="write a standalone browser report")
     args = parser.parse_args()
+    if args.command == "init":
+        onboarding.initialize(args.out, read_bom)
+        return
+    if args.command == "demo":
+        folder = Path(__file__).resolve().parent / "examples"
+        path = args.html or Path(tempfile.mkdtemp(prefix="exposure-ledger-")) / "demo.html"
+        inputs = {p.resolve() for p in folder.glob("*.json")}
+        if path.resolve() in inputs:
+            raise ValueError("output would overwrite a demo input")
+        report, _ = run(inventory_path=folder / "inventory.json", evidence=read(folder / "demo-evidence.json"),
+                        endpoints=False)
+        write_html(path, report)
+        return
     if args.command == "bind":
         if args.out.resolve() == args.sbom.resolve():
             raise ValueError("output would overwrite the SBOM")
@@ -948,7 +989,12 @@ def main():
         report = read(args.snapshot)
         if report.get("format") not in REPORT_FORMATS:
             raise ValueError("unsupported report format")
-        display(report, args.all)
+        if args.html:
+            if args.html.resolve() == args.snapshot.resolve():
+                raise ValueError("output would overwrite the saved report")
+            write_html(args.html, report)
+        else:
+            display(report, args.all)
         return
     if args.command == "vex":
         report = read(args.snapshot)
@@ -997,6 +1043,10 @@ def main():
             inputs.append(inventory_path.parent / data["accepted"])
     if getattr(args, "out", None) and args.out.resolve() in {p.resolve() for p in inputs}:
         raise ValueError("output would overwrite an input file")
+    if getattr(args, "html", None):
+        protected = inputs + ([args.out] if args.out else [])
+        if args.html.resolve() in {p.resolve() for p in protected}:
+            raise ValueError("HTML output would overwrite an input or JSON output")
     sbom_errors = {}
     if getattr(args, "refresh_sbom", False) and inventory_path:
         sbom_errors = sbomgen.generate_all(inventory_path, read(inventory_path), args.tool, preserve_bound=True)
@@ -1019,7 +1069,10 @@ def main():
                                  sbom_errors=sbom_errors, surface_config=settings)
     if args.out:
         save(args.out, report)
-    display(report, args.all)
+    if args.html:
+        write_html(args.html, report)
+    else:
+        display(report, args.all)
     return gate(report, getattr(args, "fail_on", None), args.require_complete, sync_error)
 
 
