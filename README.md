@@ -274,7 +274,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - id: ledger
-        uses: PushDream/exposure-ledger@main   # pin a release tag or commit SHA once there is one
+        uses: PushDream/exposure-ledger@v1.0.0   # or a full commit SHA
         with:
           inventory: deploy/inventory.json
           check-exposure: "true"   # the hosted runner is an external vantage
