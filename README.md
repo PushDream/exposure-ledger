@@ -14,7 +14,9 @@ From a terminal, run:
 python3 ledger.py start
 ```
 
-Enter a URL and choose **Run check** to check HTTP and TLS from this computer. **Try the demo** opens a fictional report offline. **Choose JSON file** opens an existing Ledger report locally. From any report, you can return to the start screen or save a copy as HTML or JSON.
+Under **Check a deployed app**, enter the service URL and select the deployed build’s CycloneDX JSON software bill of materials (up to 16 MiB). Choose **Run dependency and endpoint checks** to see affected packages, their priorities, and a fix plan when advisory evidence identifies an action. The lookup sends package identifiers and versions to OSV, fetches the KEV catalog, and queries FIRST for scores on matched CVEs. The supplied SBOM describes the build you selected. The browser workflow does not independently verify which build is running.
+
+For HTTP and TLS checks alone, leave the file empty and choose **Run check**. **Try the demo** opens a fictional report offline. **Choose JSON file** opens an existing Ledger report locally. From any report, you can return to the start screen or save a copy as HTML or JSON.
 
 For a certificate test, enter `https://expired.badssl.com`. If the TLS verifier reaches the expired certificate, the report shows **certificate has expired**. If the connection resets before verification finishes, the report shows **Inconclusive**. Retry and compare with `https://badssl.com`. A URL-only check does not assess software dependencies. [BadSSL test endpoints](https://badssl.com/)
 
@@ -95,7 +97,7 @@ Every entry needs a `url`, an SBOM or a source. Top-level `accepted` holds accep
 
 | Command | Network | Does |
 | --- | --- | --- |
-| `start [--no-browser]` | Local browser and the service you choose to check | Open the start screen. |
+| `start [--no-browser]` | Local browser and the selected service. With an SBOM, also OSV, GitHub’s KEV mirror and FIRST. | Open the start screen. |
 | `demo [--html FILE]` | None | Create and explore a sample browser report. |
 | `init [--out FILE]` | None | Set up a service through interactive prompts. |
 | `bind --release-id ID --sbom FILE --out BUILD` | None | Bind a build’s immutable release ID to its SBOM bytes. |

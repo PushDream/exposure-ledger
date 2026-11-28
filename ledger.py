@@ -128,7 +128,7 @@ def dependency_paths(bom, components):
 
 def read_bom(raw):
     bom = json.loads(raw)
-    if bom.get("bomFormat") != "CycloneDX":
+    if not isinstance(bom, dict) or bom.get("bomFormat") != "CycloneDX":
         raise ValueError("SBOM must be a CycloneDX JSON inventory")
     meta = bom.get("metadata", {})
     root = meta.get("component") or {}
@@ -497,7 +497,7 @@ def surface_run(inventory_path, data, settings, baseline=None):
 
 
 def run(inventory_path=None, url=None, evidence=None, sync=False, probe=False, vantage="unspecified",
-        baseline=None, endpoints=True, sbom_errors=None, surface_config=None):
+        baseline=None, endpoints=True, sbom_errors=None, surface_config=None, raw_sbom=None):
     """Build one report. Returns (report, sync error or None)."""
     data = read(inventory_path) if inventory_path else {}
     rules = timeline.policy(data)
@@ -506,7 +506,14 @@ def run(inventory_path=None, url=None, evidence=None, sync=False, probe=False, v
         entries = acceptance.load(inventory_path, data)
     else:
         url = endpoint.endpoint_url(url)
-        assets = {url: endpoint_only("unspecified", "unknown", url)}
+        asset = endpoint_only("unspecified", "unknown", url)
+        if raw_sbom is not None:
+            try:
+                asset.update(read_bom(raw_sbom))
+            except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as err:
+                raise ValueError("Choose a valid CycloneDX JSON bill of materials. " + str(err)) from err
+            asset["deployment"] = {"state": "untracked"}
+        assets = {url: asset}
         entries = []
     sync_error = None
     if evidence is None and sync and any(a["packages"] for a in assets.values()):
@@ -867,8 +874,12 @@ def offline_demo():
 
 def start_interface(open_browser=True):
     import launcher
-    app = launcher.LocalApp(lambda url: run(url=url)[0], offline_demo, browser_report, REPORT_FORMATS)
+    app = launcher.LocalApp(browser_audit, offline_demo, browser_report, REPORT_FORMATS)
     launcher.serve(app, open_browser)
+
+
+def browser_audit(url, raw_sbom=None):
+    return run(url=url, raw_sbom=raw_sbom, sync=raw_sbom is not None)[0]
 
 
 def main():

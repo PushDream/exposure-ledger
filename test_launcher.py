@@ -1,8 +1,9 @@
 import http.client
+import hashlib
 import json
 import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import launcher
 import ledger
@@ -10,7 +11,7 @@ import ledger
 
 class LauncherTests(unittest.TestCase):
     def setUp(self):
-        self.audit = Mock(side_effect=lambda url: ledger.run(url=url)[0])
+        self.audit = Mock(wraps=ledger.browser_audit)
         self.app = launcher.LocalApp(self.audit, ledger.offline_demo, ledger.browser_report, ledger.REPORT_FORMATS)
         self.thread = threading.Thread(target=self.app.serve_forever, kwargs={"poll_interval": .01})
         self.thread.start()
@@ -23,7 +24,7 @@ class LauncherTests(unittest.TestCase):
     def request(self, method, route="", payload=None, **headers):
         conn = http.client.HTTPConnection("127.0.0.1", self.app.server_port, timeout=3)
         try:
-            body = None if payload is None else json.dumps(payload)
+            body = payload if payload is None or isinstance(payload, bytes) else json.dumps(payload)
             conn.request(method, self.app.prefix + route, body=body,
                          headers={"Content-Type": "application/json", "Origin": self.app.origin, **headers})
             with conn.getresponse() as r:
@@ -65,3 +66,35 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(self.request("POST", "quit", {})[0], 200)
         self.thread.join(2)
         self.assertFalse(self.thread.is_alive())
+
+    def test_deployed_app_upload_and_fix_plan(self):
+        folder = launcher.ROOT / "examples"
+        raw = (folder / "demo.cdx.json").read_bytes()
+        url = self.app.origin + "/"
+        headers = {"X-Ledger-Service": url}
+        with patch.object(ledger, "refresh", return_value=ledger.read(folder / "demo-evidence.json")) as refresh:
+            status, body, _ = self.request("POST", "app-audit", raw, **headers)
+        self.assertEqual(status, 200, body)
+        refresh.assert_called_once()
+        page = json.loads(body)["page"]
+        self.assertIn("Fix plan", self.request("GET", page)[1])
+        snapshot = json.loads(self.request("GET", page + "download.json")[1])
+        self.assertEqual(snapshot["services"][url]["sbom_sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(snapshot["fix_plan"][0]["target"], "1.0.1")
+        self.assertEqual(snapshot["endpoints"][url]["url"], url)
+
+        with patch.object(ledger, "refresh", side_effect=OSError("fixture offline")):
+            status, body, _ = self.request("POST", "app-audit", raw, **headers)
+        self.assertEqual(status, 200, body)
+        partial = self.request("GET", json.loads(body)["page"])[1]
+        self.assertIn("fixture offline", partial)
+        self.assertIn("Incomplete</strong><span>Dependency lookup", partial)
+
+    def test_invalid_upload_stops_before_lookups(self):
+        with patch.object(ledger, "refresh") as refresh, patch("endpoint.observe") as observe:
+            for raw in (b"{", b"[]", b'{"bomFormat":"SPDX"}'):
+                status, body, _ = self.request("POST", "app-audit", raw, **{"X-Ledger-Service": self.app.origin})
+                self.assertEqual(status, 400)
+                self.assertIn("CycloneDX", body)
+            refresh.assert_not_called()
+            observe.assert_not_called()

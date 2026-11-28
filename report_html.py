@@ -103,6 +103,8 @@ def render(report, technical):
     dependency_stat = (dependency_count, "Dependency findings")
     if report.get("source") == "Endpoint checks only" and not dependency_count:
         dependency_stat = ("Not assessed", "Dependencies")
+    elif not dependency_count and any(asset.get("lookup_gaps") for asset in services.values()):
+        dependency_stat = ("Incomplete", "Dependency lookup")
     counts = [(len(services), "Services"), dependency_stat,
               (len(rows) - dependency_count, "Open checks")]
     stats = "".join(f'<div class="stat"><strong>{v}</strong><span>{label}</span></div>' for v, label in counts)

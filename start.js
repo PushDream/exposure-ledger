@@ -1,6 +1,20 @@
 const feedback = document.querySelector('#feedback');
 const error = document.querySelector('#error');
 const controls = document.querySelectorAll('button, input');
+const sbom = document.querySelector('#sbom');
+const removeSbom = document.querySelector('#remove-sbom');
+function updateAuditMode() {
+  const hasFile = sbom.files.length > 0;
+  removeSbom.hidden = !hasFile;
+  document.querySelector('#run').textContent = hasFile ? 'Run dependency and endpoint checks' : 'Run check';
+  sbom.setCustomValidity(hasFile && sbom.files[0].size > 16 * 1024 * 1024 ? 'Choose a file of 16 MiB or less.' : '');
+}
+sbom.addEventListener('change', updateAuditMode);
+removeSbom.addEventListener('click', () => {
+  sbom.value = '';
+  updateAuditMode();
+  sbom.focus();
+});
 function busy(state) {
   controls.forEach(control => { control.disabled = state; });
 }
@@ -8,13 +22,17 @@ window.addEventListener('pageshow', () => {
   busy(false);
   feedback.textContent = '';
   document.querySelector('#file').value = '';
+  updateAuditMode();
 });
-async function submit(action, data, message) {
+async function submit(action, data, message, headers = {}) {
   busy(true);
   error.textContent = '';
   feedback.textContent = message;
   try {
-    const response = await fetch(action, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)});
+    const response = await fetch(action, {
+      method: 'POST', headers: {'Content-Type': 'application/json', ...headers},
+      body: data instanceof File ? data : JSON.stringify(data)
+    });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || 'Unable to complete this request.');
     if (action === 'quit') {
@@ -30,7 +48,13 @@ async function submit(action, data, message) {
 }
 document.querySelector('#audit').addEventListener('submit', event => {
   event.preventDefault();
-  submit('audit', {url: document.querySelector('#endpoint').value.trim()}, 'Checking the service…');
+  const url = document.querySelector('#endpoint').value.trim();
+  if (sbom.files.length) {
+    submit('app-audit', sbom.files[0], 'Looking up package advisories and checking the service…',
+           {'X-Ledger-Service': encodeURIComponent(url)});
+  } else {
+    submit('audit', {url}, 'Checking the service…');
+  }
 });
 document.querySelector('#demo').addEventListener('click', () => submit('demo', {}, 'Preparing the sample report…'));
 document.querySelector('#quit').addEventListener('click', () => submit('quit', {}, 'Stopping Exposure Ledger…'));

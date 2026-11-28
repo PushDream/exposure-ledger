@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import secrets
 import threading
+from urllib.parse import unquote
 import webbrowser
 
 ROOT = Path(__file__).resolve().parent
@@ -25,11 +26,13 @@ class LocalApp(ThreadingHTTPServer):
         self.reports = OrderedDict()
         self.lock = threading.Lock()
 
-    def report(self, action, payload):
+    def report(self, action, payload, service_url=None):
         # Rendering uses the CLI's stdout formatter. Serialize sessions within this process.
         with self.lock:
             if action == "audit":
                 report = self.run_audit(payload.get("url"))
+            elif action == "app-audit":
+                report = self.run_audit(service_url, payload)
             elif action == "demo":
                 report = self.demo_report()
             else:
@@ -91,15 +94,20 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         action = self.route()
-        if action not in ("audit", "import", "demo", "quit") or self.headers.get("Origin") != self.server.origin:
+        if action not in ("audit", "app-audit", "import", "demo", "quit") or self.headers.get("Origin") != self.server.origin:
             return self.reply(403, '{"error":"Reopen the local start screen."}', "application/json")
         if self.headers.get_content_type() != "application/json":
             return self.reply(415, '{"error":"Expected JSON."}', "application/json")
         try:
             length = int(self.headers.get("Content-Length", "-1"))
             if not 0 <= length <= MAX_BODY:
-                return self.reply(413, '{"error":"Report is too large."}', "application/json")
-            payload = json.loads(self.rfile.read(length))
+                return self.reply(413, '{"error":"Choose a file of 16 MiB or less."}', "application/json")
+            body = self.rfile.read(length)
+            if action == "app-audit":
+                url = unquote(self.headers.get("X-Ledger-Service", ""))
+                key = self.server.report(action, body, url)
+                return self.reply(200, json.dumps({"page": key + "/"}), "application/json")
+            payload = json.loads(body)
             if not isinstance(payload, dict):
                 raise ValueError("Choose an Exposure Ledger JSON report.")
             if action == "quit":
