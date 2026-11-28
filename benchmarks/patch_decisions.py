@@ -3,6 +3,7 @@ import datetime as dt
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 
@@ -46,6 +47,59 @@ def snapshot(folder, version, previous=None, fault=None):
     return ledger.run(inventory_path=path, evidence=evidence, baseline=previous, endpoints=False)[0]
 
 
+def gate_cases(folder):
+    """Check the public CLI, per-version release comparison and first-run alert policy."""
+    snapshot(folder, "1.0.0", fault="artifact only")
+    stamp = ledger.now().isoformat()
+    inv = folder / "inventory.json"
+    ev = dict(format="exposure-evidence/2", source="benchmark", fetched=stamp, kev_published=stamp, kev={}, packages={})
+    saved = folder / "evidence.json"
+    ledger.save(saved, ev)
+    cli = [sys.executable, str(Path(ledger.__file__)), "audit", "--inventory", str(inv), "--evidence", str(saved),
+           "--fail-on", "high", "--require-complete"]
+    def exit_code():
+        return subprocess.run(cli, capture_output=True).returncode
+
+    missing = exit_code()
+    first, second = "pkg:npm/demo@1.0.0", "pkg:npm/demo@2.0.0"
+    ev["packages"][first] = []
+    ledger.save(saved, ev)
+    yield "first audit incomplete versus clean", (missing, exit_code()) == (4, 0)
+
+    bom = ledger.read(folder / "app.cdx.json")
+    bom["components"].append(dict(bom["components"][0], version="2.0.0", purl=second))
+    ledger.save(folder / "app.cdx.json", bom)
+    ledger.save(inv, dict(ledger.read(inv), accepted=[
+        dict(service="web", package=second, id="A", by="ops", reason="Fixture", expires="2099-01-01")]))
+    advisory = {"id": "A", "database_severity": "HIGH"}
+    ev["packages"] = {first: [advisory], second: [advisory]}
+    def report(previous=None):
+        return ledger.run(inventory_path=inv, evidence=ev, endpoints=False, baseline=previous)[0]
+
+    before = report()
+    del ev["packages"][first]
+    gap = report(before)
+    repeated = report(gap)
+    ev["packages"][first] = []
+    recovered = report(repeated)
+    yield "waived sibling and missing lookup", (
+        [f["package"] for f in gap["pending_findings"]] == [first]
+        and [r["status"] for r in gap["changes"]] == ["coverage uncertain"]
+        and ledger.gate(gap, "high") == 3 and ledger.gate(repeated, "high") == 3
+        and not repeated["changes"] and not recovered["pending_findings"]
+        and [r["status"] for r in recovered["changes"]] == ["no longer observed for version"]
+        and ledger.gate(recovered, "high") is None)
+
+    certificate = dict(state="fail", priority="high", detail="Certificate rejected")
+    exposure = dict(state="fail", priority="urgent", detail="Private service reachable")
+    baseline = dict(services={"web": {}}, endpoints={"web": {"checks": {"certificate": certificate}}},
+                    exposure={"web": {"check": exposure}})
+    text, _ = notify.compose(baseline, True, "high", set())
+    yield "first-run endpoint and exposure failures", (
+        "Certificate rejected" in text and "Private service reachable" in text
+        and "open checks: urgent 1, high 1" in text)
+
+
 def benchmark():
     changed, absent, uncertain = "still affected after version change", "absent from deployed release", "coverage uncertain"
     # Each sequence has an independently declared oracle for the final report.
@@ -87,6 +141,10 @@ def benchmark():
             print(f"{'PASS' if ok else 'FAIL'}  {name}")
             if not ok:
                 print(seen, observed, targets, errors)
+        for name, ok in gate_cases(Path(directory)):
+            totals["cases"] += 1
+            totals["passed"] += int(ok)
+            print(f"{'PASS' if ok else 'FAIL'}  {name}")
     return totals
 
 

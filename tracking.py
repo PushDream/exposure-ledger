@@ -20,7 +20,8 @@ def groups(previous, current):
     """Join intersecting alias sets within the same service and package identity."""
     buckets = defaultdict(list)
     for side, report in (("before", previous), ("after", current)):
-        for field in ("findings", "accepted", "pending_findings"):
+        fields = ("findings", "accepted", "pending_findings") if side == "before" else ("findings", "accepted")
+        for field in fields:
             for f in report.get(field, []):
                 ids = {i.upper() for i in [f["advisory"], *(f.get("ids") or [])]}
                 buckets[(f["service"], identity(f["package"]))].append((side, field, f, ids))
@@ -43,45 +44,70 @@ def groups(previous, current):
         yield from merged.values()
 
 
+def uncertain(finding, asset, report_gaps, prior):
+    key = finding["package"]
+    gaps = asset.get("lookup_gaps", [])
+    if key in gaps or (key not in asset.get("packages", []) and any(identity(k) == identity(key) for k in gaps)):
+        return True
+    deployed = asset.get("deployment", {})
+    if prior.get("environment") and (prior["environment"] != deployed.get("environment")
+                                     or deployed.get("observed_at", "") < prior.get("observed_at", "")):
+        return True
+    return (not asset or bool(report_gaps) or deployed.get("state") == "unverified"
+            or any("not covered" not in reason for reason in asset.get("unassessed", {}))
+            or asset.get("sbom_state", "uncertain" if asset.get("gaps") else "ok") != "ok")
+
+
 def compare(previous, current):
     changes, pending = [], []
     for group in groups(previous, current):
+        service = group[0][2]["service"]
+        asset = current["services"].get(service, {})
+        deployed = asset.get("deployment", {})
+        prior_binding = previous["services"].get(service, {}).get("deployment", {})
+        observed = {f["package"] for side, _, f, _ in group if side == "after"}
+        comparable = []
+        for item in group:
+            side, field, f, _ = item
+            prior = f.get("last_deployment", prior_binding)
+            if side == "before" and f["package"] not in observed and uncertain(f, asset, current["gaps"], prior):
+                was_accepted = field == "accepted" or f.get("was_accepted", False)
+                pending.append(dict(f, last_deployment=prior, was_accepted=was_accepted))
+                if field != "pending_findings":
+                    changes.append(dict(status="coverage uncertain", service=service, package=f["package"],
+                                        advisory=f["advisory"], priority=f["priority"], was_accepted=was_accepted,
+                                        previous_packages=[f["package"]], current_packages=[]))
+            else:
+                comparable.append(item)
+
+        # An unchanged waiver on a sibling version cannot explain an open version's disappearance.
+        def waived(field, f):
+            return field == "accepted" or f.get("was_accepted", False)
+
+        unchanged_waivers = set.intersection(*(
+            {f["package"] for direction, field, f, _ in comparable if direction == side and waived(field, f)}
+            for side in ("before", "after")))
         sides = {}
         for side in ("before", "after"):
-            rows = [(field, f) for direction, field, f, _ in group if direction == side]
+            rows = [(field, f) for direction, field, f, _ in comparable
+                    if direction == side and f["package"] not in unchanged_waivers]
             if rows:
-                active = [f for field, f in rows if field != "accepted" and not f.get("was_accepted")]
+                active = [f for field, f in rows if not waived(field, f)]
                 choices = active or [f for _, f in rows]
                 representative = min(choices, key=lambda f: (LEVELS.index(f["priority"]), f["package"], f["advisory"]))
                 sides[side] = (representative, bool(active), sorted({f["package"] for _, f in rows}))
+        if not sides:
+            continue
         old, was_open, old_keys = sides.get("before", (None, False, []))
         new, is_open, new_keys = sides.get("after", (None, False, []))
         f = new or old
-        service = f["service"]
-        asset = current["services"].get(service, {})
-        deployed = asset.get("deployment", {})
-        prior = (old or {}).get("last_deployment", previous["services"].get(service, {}).get("deployment", {}))
         if not old:
             status = "newly observed" if is_open else "accepted"
         elif not new:
-            gaps = {identity(k) for k in asset.get("lookup_gaps", [])}
-            incomplete = (not asset or current["gaps"] or identity(old["package"]) in gaps
-                          or any("not covered" not in reason for reason in asset.get("unassessed", {}))
-                          or asset.get("sbom_state", "uncertain" if asset.get("gaps") else "ok") != "ok")
-            if prior.get("environment"):
-                incomplete = (incomplete or prior["environment"] != deployed.get("environment")
-                              or deployed.get("observed_at", "") < prior.get("observed_at", ""))
-            if incomplete or deployed.get("state") == "unverified":
-                status = "coverage uncertain"
-                for _, field, row, _ in group:
-                    pending.append(dict(row, last_deployment=prior,
-                                        was_accepted=field == "accepted" or row.get("was_accepted", False)))
-                if all(field == "pending_findings" for _, field, _, _ in group):
-                    continue
-            elif deployed.get("state") == "matched":
-                status = "absent from deployed release"
+            if unchanged_waivers:
+                status = "no longer observed for version"
             else:
-                status = "no longer observed"
+                status = "absent from deployed release" if deployed.get("state") == "matched" else "no longer observed"
         elif is_open != was_open:
             status = "acceptance ended" if is_open else "accepted"
         elif old_keys != new_keys and is_open:
@@ -93,6 +119,6 @@ def compare(previous, current):
         changes.append(dict(status=status, service=service, package=f["package"], advisory=f["advisory"],
                             priority=f["priority"], previous_priority=old and old["priority"], summary=f.get("summary"),
                             fixed=f.get("fixed"), previous_packages=old_keys, current_packages=new_keys,
-                            deployment_state=deployed.get("state", "untracked"),
+                            was_accepted=bool(old and not was_open), deployment_state=deployed.get("state", "untracked"),
                             running_release=deployed.get("running_release")))
     return sorted(changes, key=lambda r: (r["service"], r["package"], r["advisory"])), pending

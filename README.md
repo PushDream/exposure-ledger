@@ -70,6 +70,14 @@ Every entry needs a `url`, an SBOM or a source. Top-level `accepted` holds accep
 
 `audit` and `watch` take `--vantage internal|external` to record where the run came from. `--refresh-sbom` regenerates SBOMs before an audit; `watch` regenerates them by default (`--no-refresh-sbom` turns that off).
 
+For a release gate, combine `--require-complete` with a severity threshold:
+
+```sh
+python3 ledger.py audit --inventory local/inventory.json --sync --require-complete --fail-on high
+```
+
+With this configuration, exit 0 means the run recorded complete evidence and no blocking finding. Exit 3 indicates a blocking priority. Exit 4 takes precedence when the report has coverage gaps, pending findings, or unknown endpoint or exposure checks. Saved reports remain available for inspection. The completeness option also works with offline `report` and scheduled `watch`. A URL-only service records a missing-SBOM gap, so strict dependency coverage requires an SBOM.
+
 ## Verify which release is running
 
 The build pipeline records the immutable release ID and the SHA-256 of its CycloneDX SBOM. The deployment system supplies a separate runtime observation. For Docker, use the platform-specific image **config ID** for both records. A tag or a registry manifest digest identifies something different. Keep both records in a trusted artifact store. Ledger checks their consistency and freshness and relies on those producers for authenticity.
@@ -159,7 +167,7 @@ For each package, the planner compares candidate fixed releases against the save
   python3 ledger.py watch local/inventory.json --state local/state --check-exposure --telegram
 ```
 
-The first run sends a baseline. Later runs send a message only for new or raised findings at `--alert-on` priority or above (default high), resolved ones, endpoint and exposure state changes, and notices such as expiring acceptances. Each notice is sent once.
+The first run sends a baseline including unaccepted endpoint and exposure checks at the alert threshold, with separate counts for check priorities. Later runs send a message only for new or raised findings at `--alert-on` priority or above (default high), resolved ones, endpoint and exposure state changes, and notices such as expiring acceptances. Each notice is sent once.
 
 - Webhooks: `--webhook URL` or `EXPOSURE_LEDGER_WEBHOOK`, with `--webhook-format generic|slack|discord`.
 - If the alert cannot be delivered, the state is not advanced, so the next run tries again.
@@ -200,6 +208,6 @@ python3 benchmarks/patch_decisions.py
 python3 benchmarks/compare_osv.py --scanner /path/to/osv-scanner
 ```
 
-The first command runs ten offline release sequences with declared expected findings, transitions, fix targets and resolution alerts. They cover an incomplete patch, a reintroduced vulnerability, missing advisory evidence, incomplete inventory, a pending rollout, and a stale runtime observation. The missing-lookup case contains two known affected findings whose status cannot be refreshed. They remain pending.
+The first command runs ten offline release sequences with declared expected findings, transitions, fix targets and resolution alerts, plus three regression cases covering strict CI exits, version-scoped waivers during missing lookups, and first-run alerts. They cover an incomplete patch, a reintroduced vulnerability, missing advisory evidence, incomplete inventory, a pending rollout, and a stale runtime observation. The missing-lookup case contains two known affected findings whose status cannot be refreshed. They remain pending.
 
 The second command queries live OSV data with Ledger and OSV-Scanner and compares per-package advisory IDs using the same CycloneDX inputs. The recorded run with OSV-Scanner 2.7.1 agreed on all 27 package-version/advisory matches across eight package versions in npm, PyPI, Maven and Cargo, including one version with zero matches. Both tools consume OSV data. Agreement measures ingestion and matching on this sample. Updated advisories may change the count. [Recorded results](benchmarks/osv-comparison.json)

@@ -9,6 +9,17 @@ from scoring import LEVELS
 TELEGRAM_LIMIT = 4000
 
 
+def open_checks(report):
+    for service, observation in report.get("endpoints", {}).items():
+        for key, check in observation["checks"].items():
+            if check.get("priority") and not check.get("accepted") and check["state"] != "pass":
+                yield "endpoint", service, key, check
+    for service, exposure in report.get("exposure", {}).items():
+        check = exposure["check"]
+        if check.get("priority") and not check.get("accepted") and check["state"] != "pass":
+            yield "exposure", service, "exposure", check
+
+
 def counts(report):
     tally = Counter(f["priority"] for f in report.get("findings", []))
     text = " · ".join(f"{level} {tally.get(level, 0)}" for level in LEVELS)
@@ -16,12 +27,16 @@ def counts(report):
         text += f" · accepted {len(report['accepted'])}"
     if report.get("pending_findings"):
         text += f" · pending verification {len(report['pending_findings'])}"
+    checks = Counter(c["priority"] for _, _, _, c in open_checks(report))
+    if checks:
+        text += " · open checks: " + ", ".join(f"{level} {checks[level]}" for level in LEVELS if checks[level])
     return text
 
 
 def summary(report):
     tally = Counter(f["priority"] for f in report.get("findings", []))
-    return dict(open={level: tally.get(level, 0) for level in LEVELS}, accepted=len(report.get("accepted", [])),
+    checks = Counter(c["priority"] for _, _, _, c in open_checks(report))
+    return dict(open_checks={level: checks[level] for level in LEVELS}, open={level: tally.get(level, 0) for level in LEVELS}, accepted=len(report.get("accepted", [])),
                 generated=report.get("generated"))
 
 
@@ -59,6 +74,9 @@ def compose(report, first, alert_on, sent):
     lines = []
     if first:
         lines.append(f"Baseline recorded for {len(report.get('services', {}))} service(s).")
+        for kind, service, key, check in sorted(open_checks(report), key=lambda item: LEVELS.index(item[3]["priority"])):
+            if _within(check["priority"], threshold):
+                lines.append(f"{kind.upper()} {check['priority'].upper()} {service} {key}: {check['detail']}")
         for f in [f for f in report.get("findings", []) if _within(f["priority"], threshold)][:10]:
             lines.append(finding_line(f["priority"].upper(), f))
         for plan in report.get("fix_plan", [])[:3]:
@@ -76,8 +94,8 @@ def compose(report, first, alert_on, sent):
                     lines.append(finding_line(f"RAISED {old}->{new}", row))
             elif status == "acceptance ended" and _within(priority, threshold):
                 lines.append(finding_line(f"ACCEPTANCE ENDED {priority.upper()}", row))
-            elif status in {"still affected after version change", "no longer observed",
-                            "absent from deployed release", "coverage uncertain"} and _within(priority, threshold):
+            elif status in {"still affected after version change", "no longer observed", "no longer observed for version",
+                            "absent from deployed release", "coverage uncertain"} and not row.get("was_accepted") and _within(priority, threshold):
                 lines.append(change_line(row))
         for row in report.get("endpoint_changes", []):
             lines.append(f"ENDPOINT {row['service']} {row['check']}: {row['before']} -> {row['after']}")

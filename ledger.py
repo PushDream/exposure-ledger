@@ -598,7 +598,18 @@ def display(report, show_all=False):
 
 # Commands
 
-def gate(report, fail_on):
+def gate(report, fail_on, require_complete=False, sync_error=None):
+    if require_complete:
+        gaps = bool(report.get("gaps") or report.get("pending_findings")
+                    or any(a.get("gaps") for a in report.get("services", {}).values()))
+        unknown_endpoint = any(c["state"] == "unknown" for obs in report.get("endpoints", {}).values()
+                               for c in obs["checks"].values())
+        unknown_exposure = any(e["check"]["state"] == "unknown" for e in report.get("exposure", {}).values())
+        if gaps or unknown_endpoint or unknown_exposure or sync_error:
+            print("Evidence incomplete; inspect coverage gaps, pending findings and unknown checks.", file=sys.stderr)
+            return 4
+    if sync_error:
+        return 1
     if fail_on and blocking(report).intersection(LEVELS[:LEVELS.index(fail_on) + 1]):
         return 3
     return None
@@ -661,9 +672,7 @@ def watch(args):
             for old in sorted(history.glob("*.json"))[:-args.keep]:
                 old.unlink()
         save(notified, sorted(remember))
-    if sync_error:
-        return 1
-    return gate(report, args.fail_on)
+    return gate(report, args.fail_on, args.require_complete, sync_error)
 
 
 def main():
@@ -725,6 +734,8 @@ def main():
     watch_cmd.add_argument("--webhook-format", choices=["generic", "slack", "discord"], default="generic")
     watch_cmd.add_argument("--keep", type=int, default=30, help="reports to keep in the history (default 30)")
     watch_cmd.add_argument("--fail-on", choices=LEVELS)
+    for cmd in (audit, run_cmd, watch_cmd):
+        cmd.add_argument("--require-complete", action="store_true", help="exit 4 for incomplete evidence")
     bind = subs.add_parser("bind", help="record a built release ID and the SHA-256 of its SBOM")
     bind.add_argument("--release-id", required=True)
     bind.add_argument("--sbom", type=Path, required=True)
@@ -823,9 +834,7 @@ def main():
     if args.out:
         save(args.out, report)
     display(report, args.all)
-    if sync_error:
-        return 1
-    return gate(report, getattr(args, "fail_on", None))
+    return gate(report, getattr(args, "fail_on", None), args.require_complete, sync_error)
 
 
 if __name__ == "__main__":

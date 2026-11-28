@@ -442,9 +442,9 @@ class WatchTests(unittest.TestCase):
         self.ws = Workspace(self.tmp.name, [{"name": "web", "owner": "me", "exposure": "public"}], [comp("l", LODASH)])
         self.state = Path(self.tmp.name) / "state"
 
-    def watch(self, ev, sent, side_effect=None):
+    def watch(self, ev, sent, side_effect=None, extra=()):
         argv = ["ledger", "watch", str(self.ws.inventory), "--state", str(self.state), "--no-refresh-sbom",
-                "--webhook", "https://hooks.example/x"]
+                "--webhook", "https://hooks.example/x", *extra]
         refresh = {"side_effect": ev} if isinstance(ev, Exception) else {"return_value": ev}
         with patch.object(sys, "argv", argv), patch.object(ledger, "refresh", **refresh), \
                 patch.object(notify, "webhook", side_effect=lambda text, *a: sent.append(text) if not side_effect
@@ -467,6 +467,35 @@ class WatchTests(unittest.TestCase):
         self.watch(two, sent)
         self.assertEqual(len(sent), 2)
         self.assertIn("NEW HIGH web: npm lodash 4.17.20 GHSA-bbbb", sent[1])
+
+    def test_first_run_checks_reach_delivery_and_respect_acceptances(self):
+        data = ledger.read(self.ws.inventory)
+        data["services"][0]["url"] = "https://fixture.example/"
+        data["accepted"] = [dict(service="web", id="response", reason="Fixture", by="ops", expires="2099-01-01")]
+        ledger.save(self.ws.inventory, data)
+        obs = dict(url="https://fixture.example/", checks={
+            "certificate": endpoint.check("fail", "Certificate expired", "high"),
+            "response": endpoint.check("unknown", "Waived response", "high"),
+            "hsts": endpoint.check("fail", "Review HSTS", "review")})
+        sent = []
+        with patch.object(endpoint, "observe", return_value=obs):
+            self.watch(evidence({LODASH: []}), sent)
+            self.watch(evidence({LODASH: []}), sent)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("ENDPOINT HIGH web certificate: Certificate expired", sent[0])
+        self.assertIn("open checks: high 1, review 1", sent[0])
+        self.assertNotIn("Waived response", sent[0])
+        self.assertNotIn("Review HSTS", sent[0])
+
+    def test_strict_watch_exit_codes(self):
+        sent = []
+        args = ("--require-complete", "--fail-on", "high")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.watch(evidence({}), sent, extra=args), 4)
+            self.assertEqual(self.watch(OSError("offline"), sent, extra=args), 4)
+        high = evidence({LODASH: [record("GHSA-test", vector=HIGH_VECTOR)]})
+        self.assertEqual(self.watch(high, sent, extra=args), 3)
+        self.assertIsNone(self.watch(evidence({LODASH: []}), sent, extra=args))
 
     def test_feed_outage_keeps_findings_and_alerts_once(self):
         sent = []
