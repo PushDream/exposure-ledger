@@ -1,5 +1,7 @@
 """Local, evidence-based vulnerability triage for deployed services."""
 from collections import deque
+import endpoint
+import dns_inventory
 import argparse
 import concurrent.futures
 import datetime as dt
@@ -92,6 +94,13 @@ def inventory(path):
             raise ValueError("each service needs a unique name and an owner")
         if exposure not in {"public", "private", "unknown"}:
             raise ValueError(f"{name} has invalid exposure")
+        url = endpoint.endpoint_url(service["url"]) if "url" in service else None
+        if "sbom" not in service:
+            if not url:
+                raise ValueError(f"{name} needs an endpoint URL or an SBOM")
+            assets[name] = dict(owner=owner, exposure=exposure, url=url, packages=[],
+                                dependency_paths={}, sbom_sha256=None, gaps=["SBOM not provided"])
+            continue
         path_to_bom = Path(path).parent / service["sbom"]
         raw = path_to_bom.read_bytes()
         bom = json.loads(raw)
@@ -124,6 +133,8 @@ def inventory(path):
         assets[name] = dict(owner=owner, exposure=exposure, packages=sorted(packages),
                             dependency_paths=dependency_paths(bom, refs),
                             sbom_sha256=hashlib.sha256(raw).hexdigest(), gaps=sorted(set(warnings)))
+        if url:
+            assets[name]["url"] = url
     if not assets:
         raise ValueError("inventory is empty")
     return assets
@@ -223,7 +234,8 @@ def changes(previous, report):
 
 
 def display(report):
-    print(f"Evidence: {report['source']} | retrieved {report['fetched']}")
+    print("Report generated:", report["generated"])
+    print("Evidence:", report["source"], report["fetched"] or "")
     for msg in report["gaps"]:
         print(f"  COVERAGE  {msg}")
     for name, asset in report["services"].items():
@@ -243,6 +255,14 @@ def display(report):
     for package, services in sorted(shared.items()):
         if len(services) > 1:
             print(f"  Shared dependency: {package} affects {', '.join(sorted(services))}")
+    for name, obs in report.get("endpoints", {}).items():
+        print(f"\n{name}  {obs['url']}  observed {obs['observed']}")
+        for key, value in obs["checks"].items():
+            print(f"  {value['state'].upper()}  {key}  {value['detail']}")
+            if value["action"]:
+                print(f"    {value['action']}")
+    for row in report.get("endpoint_changes", []):
+        print("  Endpoint change: {service} {check} {before} -> {after}".format(**row))
     if "changes" in report:
         print(f"\n{len(report['changes'])} finding change(s)")
         for row in report["changes"]:
@@ -260,26 +280,109 @@ def main():
     run.add_argument("--evidence", required=True, type=Path)
     run.add_argument("--previous", type=Path)
     run.add_argument("--out", type=Path)
+    audit = subs.add_parser("audit", help="check configured endpoints and correlate by service")
+    targets = audit.add_mutually_exclusive_group(required=True)
+    targets.add_argument("--url", help="hostname or HTTP(S) endpoint")
+    targets.add_argument("--inventory", type=Path)
+    sources = audit.add_mutually_exclusive_group()
+    sources.add_argument("--evidence", type=Path, help="previously downloaded package evidence")
+    sources.add_argument("--sync", action="store_true", help="send package IDs to OSV and fetch CISA KEV")
+    audit.add_argument("--previous", type=Path)
+    audit.add_argument("--out", type=Path)
+    audit.add_argument("--fail-on", choices=LEVELS, help="exit 3 for this priority or higher")
+    show = subs.add_parser("show", help="read a saved report without network access")
+    show.add_argument("snapshot", type=Path)
+    discover = subs.add_parser("discover", help="compare DNS record exports with configured hosts offline")
+    discover.add_argument("--records", required=True, type=Path)
+    discover.add_argument("--zone", required=True)
+    discover.add_argument("--inventory", type=Path)
+    discover.add_argument("--out", type=Path)
     args = parser.parse_args()
-    inputs = [args.inventory] + [args.inventory.parent / row["sbom"] for row in read(args.inventory)["services"]]
-    inputs.extend(p for p in (getattr(args, "evidence", None), getattr(args, "previous", None)) if p)
+    if args.command == "discover":
+        inputs = [p.resolve() for p in (args.records, args.inventory) if p]
+        if args.out and args.out.resolve() in inputs:
+            raise ValueError("output would overwrite an input file")
+        services = read(args.inventory)["services"] if args.inventory else []
+        result = dns_inventory.discover(read(args.records), args.zone, services)
+        if args.out:
+            save(args.out, result)
+        print(f"{result['zone']} | {result['provider']} | {len(result['hosts'])} host record group(s)")
+        for row in result["hosts"]:
+            print(f"  {row['status']:16} {row['host']}  {', '.join(row['record_types'])}  {', '.join(row['services'])}")
+        return
+    if args.command == "show":
+        report = read(args.snapshot)
+        if report["format"] != "exposure-report/1":
+            raise ValueError("unsupported report format")
+        display(report)
+        return
+
+    inputs = [p for p in (args.inventory, getattr(args, "evidence", None),
+                           getattr(args, "previous", None)) if p]
+    if args.inventory:
+        inputs.extend(args.inventory.parent / row["sbom"] for row in read(args.inventory)["services"]
+                      if "sbom" in row)
+        assets = inventory(args.inventory)
+    else:
+        url = endpoint.endpoint_url(args.url)
+        assets = {url: dict(owner="unspecified", exposure="unknown", url=url, packages=[],
+                            dependency_paths={}, sbom_sha256=None, gaps=["SBOM not provided"])}
     if args.out and args.out.resolve() in {p.resolve() for p in inputs}:
         raise ValueError("output would overwrite an input file")
-    assets = inventory(args.inventory)
     if args.command == "sync":
         save(args.out, refresh(assets))
         print(f"Saved evidence to {args.out}")
         return
-    report = analyze(assets, read(args.evidence))
-    if args.previous:
-        report["changes"] = changes(read(args.previous), report)
+
+    baseline = read(args.previous) if args.previous else None
+    sync_error = None
+    if args.evidence:
+        evidence = read(args.evidence)
+    elif args.sync:
+        try:
+            evidence = refresh(assets)
+        except (OSError, ValueError, KeyError, TypeError) as err:
+            sync_error = f"Advisory sync incomplete: {err}"
+            evidence = None
+    elif any(a["packages"] for a in assets.values()):
+        parser.error("choose --evidence FILE or --sync for advisory lookups")
+    else:
+        evidence = None
+    if evidence is None:
+        report = dict(format="exposure-report/1", source="Endpoint checks only",
+                      generated=now().isoformat(), fetched=None, kev_published=None,
+                      gaps=[], services=assets, findings=[])
+    else:
+        report = analyze(assets, evidence)
+    if sync_error:
+        report["source"] = "OSV and CISA KEV"
+        report["gaps"].append(sync_error)
+        for asset in assets.values():
+            if asset["packages"]:
+                asset["gaps"].append("Advisory lookup unavailable for this run")
+    if args.command == "audit":
+        urls = sorted({a["url"] for a in assets.values() if "url" in a})
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            observations = dict(zip(urls, pool.map(endpoint.observe, urls)))
+        report["endpoints"] = {name: observations[a["url"]] for name, a in assets.items() if "url" in a}
+    if baseline is not None:
+        report["changes"] = changes(baseline, report)
+        if args.command == "audit":
+            report["endpoint_changes"] = endpoint.compare(baseline.get("endpoints", {}), report["endpoints"])
     if args.out:
         save(args.out, report)
     display(report)
+    if sync_error:
+        return 1
+    if getattr(args, "fail_on", None):
+        priorities = {f["priority"] for f in report["findings"]}
+        priorities.update(c["priority"] for obs in report["endpoints"].values() for c in obs["checks"].values())
+        if priorities.intersection(LEVELS[:LEVELS.index(args.fail_on) + 1]):
+            return 3
 
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except (ValueError, KeyError, TypeError, OSError, AttributeError) as error:
         sys.exit(f"ledger: {error}")

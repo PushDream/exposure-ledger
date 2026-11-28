@@ -1,8 +1,30 @@
 # Exposure Ledger
 
-Exposure Ledger answers a maintenance question. Which deployed services warrant attention first when a dependency has a published advisory?
+Check a web service from the machine running the CLI, identify DNS records missing from your inventory, and prioritize published dependency advisories across deployed services. Python 3.11 or newer is sufficient.
 
-Give it a CycloneDX JSON software bill of materials (SBOM) for each release, the service owner, and whether that service is public, private, or of unknown exposure. It checks exact package identifiers against OSV, joins advisory IDs and aliases to the CISA Known Exploited Vulnerabilities catalog, and produces a terminal report or a JSON snapshot. It records the SHA-256 of each supplied SBOM. The operator supplies the deployment mapping and exposure classification.
+## Check one endpoint
+
+Replace the example hostname with a service you operate. A bare hostname selects HTTPS. A URL can specify a port and health-check path.
+
+```sh
+python3 ledger.py audit --url https://your-service.example/health --out first.json
+python3 ledger.py audit --url https://your-service.example/health --previous first.json --out latest.json
+python3 ledger.py show latest.json
+```
+
+The report records the connected peer IP, HTTP status, negotiated TLS version, verified certificate expiry and presence of a positive HSTS max-age. Redirects are recorded at the configured endpoint. The client sends HEAD and retries with GET if the service returns 405 or 501. It reads response headers and closes the connection. The TLS check uses the local trust store. A failed connection leaves unobserved checks marked unknown.
+
+A successful request confirms reachability from the machine that ran it. Run the CLI from the network whose perspective you need. Supply the service's public or private classification in your inventory when ranking dependency findings.
+
+## Find gaps in your DNS inventory
+
+Use a complete Route 53 list-resource-record-sets JSON export or a single-page Cloudflare DNS records API response. This command runs offline and accepts an optional monitoring inventory.
+
+```sh
+python3 ledger.py discover --zone example.test --records examples/dns-records.json --inventory examples/inventory.json
+```
+
+The bundled example finds an untracked assets hostname and a tracked storefront. Discovery groups A, AAAA and CNAME records within the supplied zone, including Route 53 aliases, and labels wildcard records separately. A configured-only name may be covered by a wildcard or another DNS view. The export describes DNS configuration. Endpoint checks establish whether a particular web service responds.
 
 ## Try the offline demo
 
@@ -22,7 +44,7 @@ Create a local directory for inventories, SBOMs, evidence and reports. Copy your
 ```json
 {
   "services": [
-    {"name": "checkout", "owner": "payments", "exposure": "public", "sbom": "checkout.cdx.json"}
+    {"name": "checkout", "owner": "payments", "exposure": "public", "url": "https://checkout.example/health", "sbom": "checkout.cdx.json"}
   ]
 }
 ```
@@ -33,6 +55,16 @@ SBOM paths are relative to the inventory file. Use a unique service name for eac
 python3 ledger.py sync local/inventory.json --out local/evidence.json
 python3 ledger.py report local/inventory.json --evidence local/evidence.json --out local/first.json
 ```
+
+To collect a combined report, run the following command with your configured service URLs. An inventory entry can supply a URL, an SBOM, or both. Each endpoint result and package finding uses the service identity in that entry.
+
+```sh
+python3 ledger.py audit --inventory local/inventory.json --evidence local/evidence.json --out local/audit.json --fail-on high
+```
+
+Use `--sync` in place of `--evidence FILE` to fetch advisories in the same run. If a feed fails during a combined audit, the CLI saves available endpoint observations, marks the advisory coverage gap and exits 1. The separate sync command preserves the last complete evidence file.
+
+For automated checks, `--fail-on` accepts urgent, high or review and returns exit code 3 when a check meets the threshold. A certificate verification failure, expiry within 14 days, a server error or an unavailable endpoint receives high priority. Cleartext HTTP, a missing positive HSTS max-age or a 4xx response receives review priority. A 401 or 403 can be intentional. Without a gate, completed observations exit 0 even if an endpoint is down. Use `--previous` with the same evidence source for endpoint state transitions and dependency finding changes.
 
 After a release, update the SBOM, repeat the sync, then compare snapshots.
 

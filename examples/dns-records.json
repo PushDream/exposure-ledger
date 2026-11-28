@@ -1,0 +1,6 @@
+{
+  "ResourceRecordSets": [
+    {"Name":"store.example.test.","Type":"A","TTL":300,"ResourceRecords":[{"Value":"192.0.2.1"}]},
+    {"Name":"assets.example.test.","Type":"CNAME","TTL":300,"ResourceRecords":[{"Value":"store.example.test."}]}
+  ]
+}

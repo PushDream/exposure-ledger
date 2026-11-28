@@ -1,0 +1,123 @@
+"""Observations from a normal request to one configured web endpoint."""
+import datetime as dt
+import http.client
+import ipaddress
+import re
+import socket
+import ssl
+from urllib.parse import urlsplit, urlunsplit
+
+
+def endpoint_url(value):
+    if not isinstance(value, str) or not value or not value.isascii() or any(
+        ord(c) < 33 or ord(c) == 127 or c == "\\" for c in value
+    ):
+        raise ValueError("enter an ASCII hostname or HTTP(S) URL without whitespace")
+    parsed = urlsplit(value if "://" in value else "https://" + value)
+    host = parsed.hostname
+    if (parsed.scheme not in {"http", "https"} or not host or parsed.username is not None
+            or "?" in value or "#" in value or parsed.port == 0):
+        raise ValueError("endpoint must use HTTP(S) without credentials, query or fragment")
+    if not re.fullmatch(r"(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(?::[0-9]+)?", parsed.netloc):
+        raise ValueError("invalid endpoint authority")
+    if ":" in host:
+        ipaddress.IPv6Address(host)
+        host = f"[{host}]"
+    elif not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", s)
+                 for s in host.rstrip(".").split(".")):
+        raise ValueError("invalid hostname")
+    if parsed.port is not None:
+        host += f":{parsed.port}"
+    return urlunsplit((parsed.scheme, host, parsed.path or "/", "", ""))
+
+
+def check(state, detail, priority=None, action=None):
+    return dict(state=state, detail=detail, priority=priority, action=action)
+
+
+def observe(url, timeout=8):
+    parsed = urlsplit(url)
+    secure = parsed.scheme == "https"
+    checks = {"https": check("pass", "HTTPS configured") if secure else
+              check("fail", "Endpoint uses cleartext HTTP", "review", "Configure an HTTPS URL.")}
+    observation = dict(url=url, observed=dt.datetime.now(dt.timezone.utc).isoformat(), checks=checks)
+    checks["response"] = check("unknown", "No HTTP response observed")
+    if secure:
+        for key in ("certificate", "expiry", "hsts"):
+            checks[key] = check("unknown", "No verified observation")
+    for method in ("HEAD", "GET"):
+        if secure:
+            conn = http.client.HTTPSConnection(parsed.hostname, parsed.port, timeout=timeout,
+                                               context=ssl.create_default_context())
+        else:
+            conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=timeout)
+        try:
+            conn.connect()
+            observation["peer"] = conn.sock.getpeername()[0]
+            if secure:
+                checks["certificate"] = check("pass", "Certificate verified for the configured host")
+                observation["tls_version"] = conn.sock.version()
+                expires = dt.datetime.fromtimestamp(ssl.cert_time_to_seconds(
+                    conn.sock.getpeercert()["notAfter"]), dt.timezone.utc)
+                observation["expires"] = expires.isoformat()
+                days = (expires - dt.datetime.now(dt.timezone.utc)).days
+                checks["expiry"] = (check("fail", f"Expires in {days} days", "high",
+                                          "Check certificate renewal and deploy the renewed chain.")
+                                    if days < 14 else check("pass", f"Expires in {days} days"))
+            conn.request(method, parsed.path, headers={"User-Agent": "ExposureLedger/2",
+                                                       "Connection": "close"})
+            with conn.getresponse() as response:
+                if method == "HEAD" and response.status in (405, 501):
+                    continue
+                status = response.status
+                observation.update(method=method, http_status=status)
+                if status >= 500:
+                    checks["response"] = check("fail", f"HTTP {status}", "high",
+                                                "Inspect service and reverse proxy logs.")
+                elif status >= 400:
+                    checks["response"] = check("review", f"HTTP {status}", "review",
+                                               "Confirm this endpoint should return that access status.")
+                else:
+                    checks["response"] = check("pass", f"HTTP {status}")
+                if secure:
+                    # Browsers use the first STS field. Duplicate max-age directives invalidate it.
+                    policy = (response.headers.get_all("Strict-Transport-Security") or [""])[0]
+                    directives = [s.strip() for s in policy.split(";")]
+                    ages = [d for d in directives if d.split("=", 1)[0].strip().lower() == "max-age"]
+                    age = re.fullmatch(r'max-age\s*=\s*(?:"([0-9]+)"|([0-9]+))', ages[0], re.I) if len(ages) == 1 else None
+                    enabled = age and (age[1] or age[2]).strip("0")
+                    checks["hsts"] = (check("pass", "Positive HSTS max-age observed") if enabled else
+                                      check("fail", "No positive HSTS max-age observed", "review",
+                                            "Review HSTS for browser-facing HTTPS services."))
+                break
+        except ssl.SSLCertVerificationError as err:
+            checks["certificate"] = check("fail", err.verify_message, "high",
+                                          "Verify the hostname, certificate chain and client trust store.")
+            break
+        except (OSError, http.client.HTTPException) as err:
+            kind = "DNS lookup failed" if isinstance(err, socket.gaierror) else "Connection or request failed"
+            checks["response"] = check("unknown", f"{kind}: {err}", "high",
+                                       "Check service availability from this machine.")
+            break
+        finally:
+            conn.close()
+    return observation
+
+
+def compare(previous, current):
+    changes = []
+    for service in sorted(previous.keys() | current.keys()):
+        old, new = previous.get(service), current.get(service)
+        if not old or not new or old["url"] != new["url"]:
+            changes.append(dict(service=service, check="endpoint", before=old and old["url"],
+                                after=new and new["url"]))
+            continue
+        for key in sorted(old["checks"].keys() | new["checks"].keys()):
+            before = old["checks"].get(key, {}).get("state", "unknown")
+            after = new["checks"].get(key, {}).get("state", "unknown")
+            if before != after:
+                changes.append(dict(service=service, check=key, before=before, after=after))
+        if old.get("http_status") and new.get("http_status") and old["http_status"] != new["http_status"]:
+            changes.append(dict(service=service, check="http_status", before=old["http_status"],
+                                after=new["http_status"]))
+    return changes
