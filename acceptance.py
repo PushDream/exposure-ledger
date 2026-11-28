@@ -10,6 +10,7 @@ from pathlib import Path
 import uuid
 
 import packages
+from surface import SURFACE_ID
 
 JUSTIFICATIONS = {"code_not_present", "code_not_reachable", "requires_configuration",
                   "requires_dependency", "requires_environment", "protected_by_compiler",
@@ -35,8 +36,9 @@ def load(inventory_path, data):
             expires = dt.date.fromisoformat(entry["expires"])
         except ValueError:
             raise ValueError(f"{where}: expires must be a date such as 2027-03-31") from None
-        if "covers_kev" in entry and not isinstance(entry["covers_kev"], bool):
-            raise ValueError(f"{where}: covers_kev must be a JSON boolean")
+        for flag in ("covers_kev", "covers_malicious"):
+            if flag in entry and not isinstance(entry[flag], bool):
+                raise ValueError(f"{where}: {flag} must be a JSON boolean")
         status = entry.get("status", "accepted")
         if status not in ("accepted", "not_affected"):
             raise ValueError(f"{where}: status must be accepted or not_affected")
@@ -44,6 +46,26 @@ def load(inventory_path, data):
             raise ValueError(f"{where}: not_affected needs a justification: {', '.join(sorted(JUSTIFICATIONS))}")
         entries.append(dict(entry, status=status, expires=expires.isoformat()))
     return entries
+
+
+CHECK_IDS = {"https", "response", "certificate", "expiry", "hsts"}
+
+
+def _section(entry):
+    identifier = entry["id"].lower()
+    if SURFACE_ID.fullmatch(identifier):
+        return "surface"
+    if identifier in CHECK_IDS:
+        return "endpoints"
+    return "exposure" if identifier == "exposure" else "findings"
+
+
+def _checked(report):
+    """Report sections this run actually assessed."""
+    sections = {name for name in ("endpoints", "exposure", "surface") if report.get(name)}
+    if report.get("source") not in ("Endpoint checks only", "Surface only"):
+        sections.add("findings")
+    return sections
 
 
 def _package_matches(entry, key):
@@ -78,6 +100,10 @@ def apply(report, entries, today=None):
             target["acceptance_void"] = "now known exploited (CISA KEV)"
             note("kev", entry, service, f"Acceptance of {label} no longer applies: it is now known exploited (CISA KEV).")
             return False
+        if target.get("malicious") and entry.get("covers_malicious") is not True:
+            target["acceptance_void"] = "malicious package"
+            note("malicious", entry, service, f"Acceptance of {label} does not apply: the package is malicious.")
+            return False
         if expires < today:
             target["acceptance_expired"] = entry["expires"]
             note("expired", entry, service, f"Acceptance of {label} expired on {entry['expires']}.")
@@ -101,6 +127,7 @@ def apply(report, entries, today=None):
     checks = [(service, key, value) for service, obs in report.get("endpoints", {}).items()
               for key, value in obs["checks"].items()]
     checks += [(service, "exposure", value["check"]) for service, value in report.get("exposure", {}).items()]
+    checks += [(f["target"], f["id"], f) for f in (report.get("surface") or {}).get("findings", [])]
     for service, key, value in checks:
         if value["state"] == "pass":
             continue
@@ -110,7 +137,7 @@ def apply(report, entries, today=None):
 
     if not report.get("gaps"):  # with incomplete evidence an unmatched entry may still be needed
         for index, entry in enumerate(entries):
-            if index not in used:
+            if index not in used and _section(entry) in _checked(report):
                 note("unused", entry, entry["service"],
                      f"Acceptance of {entry['id']} on {entry['service']} matches nothing in this report; "
                      "remove it if the issue is gone.")

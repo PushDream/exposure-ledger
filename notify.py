@@ -18,6 +18,15 @@ def open_checks(report):
         check = exposure["check"]
         if check.get("priority") and not check.get("accepted") and check["state"] != "pass":
             yield "exposure", service, "exposure", check
+    for finding in (report.get("surface") or {}).get("findings", []):
+        if not finding.get("accepted"):
+            yield "surface", finding["target"], finding["id"], finding
+
+
+def surface_line(row):
+    if row["kind"] == "host":
+        return f"SURFACE {row['target']} {row['change']}"
+    return f"SURFACE port {row['port']} {row['change']} on {row['target']}"
 
 
 def counts(report):
@@ -41,12 +50,22 @@ def summary(report):
 
 
 def finding_line(prefix, row):
+    if row.get("malicious"):
+        prefix = prefix.replace("URGENT", "MALICIOUS PACKAGE")
+        return f"{prefix} {row['service']}: {packages.label(row['package'])} {row['advisory']} — remove it"
     fix = f" — fix: upgrade to {row['fixed']}" if row.get("fixed") else ""
     return (f"{prefix} {row['service']}: {packages.label(row['package'])} {row['advisory']}"
             f" — {row.get('summary') or row['advisory']}{fix}")
 
 
 def change_line(row):
+    line = _change_line(row)
+    if row.get("days_open") is not None:
+        line += f" (open {row['days_open']} day(s))"
+    return line
+
+
+def _change_line(row):
     before = row.get("previous_packages", [])
     after = row.get("current_packages", [])
     if row["status"] == "still affected after version change":
@@ -80,7 +99,9 @@ def compose(report, first, alert_on, sent):
         for f in [f for f in report.get("findings", []) if _within(f["priority"], threshold)][:10]:
             lines.append(finding_line(f["priority"].upper(), f))
         for plan in report.get("fix_plan", [])[:3]:
-            if plan.get("target"):
+            if plan.get("remove"):
+                lines.append(f"Remove first: {packages.label(plan['package'])} (malicious package)")
+            elif plan.get("target"):
                 lines.append(f"Fix first: {packages.label(plan['package'])} -> {plan['target']} "
                              f"clears {plan['advisories']} advisory(ies)")
     else:
@@ -101,6 +122,8 @@ def compose(report, first, alert_on, sent):
             lines.append(f"ENDPOINT {row['service']} {row['check']}: {row['before']} -> {row['after']}")
         for row in report.get("exposure_changes", []):
             lines.append(f"EXPOSURE {row['service']}: {row['before']} -> {row['after']}")
+        for row in report.get("surface_changes", []):
+            lines.append(surface_line(row))
     lines += [n["text"] for n in fresh]
     if not lines:
         return None, sent & current

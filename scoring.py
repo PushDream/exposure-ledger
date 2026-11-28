@@ -98,6 +98,9 @@ def group(records):
         root = find(record["id"].upper())
         for value in _ids(record):
             parent[find(value)] = root
+    malicious = [r for r in singles if r.get("malicious")]
+    for record in malicious[1:]:  # OSV MAL- and GitHub malware advisories describe one compromise
+        parent[find(record["id"].upper())] = find(malicious[0]["id"].upper())
     groups = {}
     for record in singles:
         groups.setdefault(find(record["id"].upper()), []).append(record)
@@ -299,10 +302,16 @@ def percent(value):
     return ">99%" if value >= 0.995 else f"{value:.0%}"
 
 
-def rank(sev, public, epss=None, kev=False, cvss=None, distro_unimportant=False):
-    """(priority, reason). KEV decides first; then the distribution's own triage; then severity and
-    exposure, raised by EPSS."""
+MALICIOUS_REASON = ("malicious package (OpenSSF/OSV or GitHub malware advisory): remove it and treat "
+                    "systems that installed it as compromised")
+
+
+def rank(sev, public, epss=None, kev=False, cvss=None, distro_unimportant=False, malicious=False):
+    """(priority, reason). A malicious package decides first, then KEV, then the distribution's own
+    triage, then severity and exposure, raised by EPSS."""
     where = "internet-facing" if public else "not internet-facing"
+    if malicious:
+        return "urgent", MALICIOUS_REASON
     if kev:
         return ("urgent", "known exploited (CISA KEV) on an internet-facing service") if public else \
                ("high", "known exploited (CISA KEV), not internet-facing")

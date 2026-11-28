@@ -118,7 +118,8 @@ def compare(previous, current):
             continue
         changes.append(dict(status=status, service=service, package=f["package"], advisory=f["advisory"],
                             priority=f["priority"], previous_priority=old and old["priority"], summary=f.get("summary"),
-                            fixed=f.get("fixed"), previous_packages=old_keys, current_packages=new_keys,
+                            fixed=f.get("fixed"), malicious=f.get("malicious", False), first_seen=f.get("first_seen"),
+                            previous_packages=old_keys, current_packages=new_keys,
                             was_accepted=bool(old and not was_open), deployment_state=deployed.get("state", "untracked"),
                             running_release=deployed.get("running_release")))
     return sorted(changes, key=lambda r: (r["service"], r["package"], r["advisory"])), pending

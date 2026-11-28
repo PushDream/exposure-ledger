@@ -25,6 +25,8 @@ import notify
 import packages
 import sbomgen
 import scoring
+import surface
+import timeline
 
 OSV = "https://api.osv.dev/v1/query"
 KEV = "https://raw.githubusercontent.com/cisagov/kev-data/develop/known_exploited_vulnerabilities.json"
@@ -212,6 +214,35 @@ def fetch(url, payload=None, headers=None):
         time.sleep(2 ** attempt)
 
 
+MALWARE_CWE = "CWE-506"  # Embedded Malicious Code, used by GitHub's malware advisories
+
+
+def is_malicious(vuln):
+    ids = [vuln.get("id") or "", *(vuln.get("aliases") or [])]
+    cwes = (vuln.get("database_specific") or {}).get("cwe_ids") or []
+    return any(str(i).upper().startswith("MAL-") for i in ids) or MALWARE_CWE in cwes
+
+
+def fetch_text(url):
+    request = Request(url, headers={"User-Agent": "ExposureLedger/2"})
+    with urlopen(request, timeout=15) as response:
+        return response.read(65536).decode("utf-8", "replace")
+
+
+def surface_settings(data, zones=(), addresses=()):
+    raw = (data or {}).get("surface") or {}
+    if not isinstance(raw, dict):
+        raise ValueError('inventory "surface" must be an object with zones and addresses')
+    zones = [*raw.get("zones", []), *(zones or [])]
+    addresses = [*raw.get("addresses", []), *(addresses or [])]
+    if not zones and not addresses:
+        raise ValueError('surface needs a zone or an address: add "surface" to the inventory or pass --zone/--address')
+    limit = raw.get("max_names", surface.MAX_NAMES)
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        raise ValueError("surface max_names must be a positive whole number")
+    return dict(zones=sorted(set(zones)), addresses=list(dict.fromkeys(addresses)), max_names=limit)
+
+
 def trim(vuln, key):
     """Keep what ranking, fixing and reporting need from one OSV record."""
     record = {k: vuln.get(k) for k in ("id", "summary", "aliases")}
@@ -231,6 +262,8 @@ def trim(vuln, key):
     label = (vuln.get("database_specific") or {}).get("severity")
     if isinstance(label, str):
         record["database_severity"] = label
+    if is_malicious(vuln):
+        record["malicious"] = True
     # Keep package-specific boundaries for offline evaluation of a combined upgrade.
     record["affected"] = [{k: a[k] for k in ("ranges", "versions") if k in a} for a in affected]
     record["fixed"] = scoring.fixed_version(affected, packages.version(key), packages.version_scheme(key))
@@ -307,14 +340,16 @@ def make_finding(service, asset, key, records, ids, related, kev, epss, public, 
     if all("affected" not in r for r in records):
         fixed = scoring.highest([r.get("fixed") for r in records], scheme)
     unimportant = any(r.get("distro_urgency") == "unimportant" for r in records)
-    priority, reason = scoring.rank(sev, public, likely and likely["score"], bool(exploited), cvss, unimportant)
+    malicious = any(r.get("malicious") for r in records)
+    priority, reason = scoring.rank(sev, public, likely and likely["score"], bool(exploited), cvss, unimportant,
+                                    malicious)
     return dict(service=service, package=key, advisory=display.get(primary, primary),
                 ids=sorted(display[i] for i in ids), osv_ids=osv_ids, related=sorted(related),
                 summary=next((r.get("summary") for r in records if r.get("summary")), primary),
                 severity=sev, cvss=cvss, cvss_vector=vector, epss=likely, kev=exploited,
                 actions=sorted({kev[i]["action"] for i in exploited if kev[i].get("action")}),
                 ransomware=any(kev[i].get("ransomware") == "Known" for i in exploited),
-                fixed=fixed, verified_fixes=verified, priority=priority, reason=reason,
+                fixed=fixed, verified_fixes=verified, priority=priority, reason=reason, malicious=malicious,
                 dependency_path=asset["dependency_paths"].get(key))
 
 
@@ -360,19 +395,25 @@ def fix_plan(findings):
         cleared = fixable if target else []
         issue = None if target or not fixable else "No common upgrade verified by the saved advisory ranges"
         cleared_ids = {f["advisory"] for f in cleared}
-        plan.append(dict(package=key, target=target, issue=issue,
+        remove = any(f.get("malicious") for f in items)
+        if remove:
+            target, issue = None, None
+        plan.append(dict(package=key, target=target, issue=issue, remove=remove,
                          advisories=len(cleared_ids),
                          unfixed=len({f["advisory"] for f in items if f["advisory"] not in cleared_ids}),
                          priorities=dict(Counter(f["priority"] for f in cleared)),
                          services=sorted({f["service"] for f in items}),
                          top=min((f["priority"] for f in items), key=LEVELS.index)))
-    plan.sort(key=lambda p: (p["target"] is None, LEVELS.index(p["top"]), -p["advisories"], p["package"]))
+    plan.sort(key=lambda p: (not p["remove"], p["target"] is None, LEVELS.index(p["top"]), -p["advisories"],
+                             p["package"]))
     return plan
 
 
 def _family(source):
     source = (source or "").lower()
-    return "endpoint" if source.startswith("endpoint") else "osv" if source.startswith("osv") else source
+    if source.startswith(("endpoint", "surface")):
+        return "endpoint"  # partial reports compare with any evidence source
+    return "osv" if source.startswith("osv") else source
 
 
 def changes(previous, report):
@@ -398,15 +439,49 @@ def blocking(report):
             found.add(value["check"]["priority"])
     if any(a.get("deployment", {}).get("state") == "unverified" for a in report.get("services", {}).values()):
         found.add("high")
+    found.update(f["priority"] for f in (report.get("surface") or {}).get("findings", []) if not f.get("accepted"))
     return found - {None}
 
 
+def finish(report, baseline, entries, rules):
+    """Decisions, ages, deadlines, fix plan, comparisons and metrics, in that order."""
+    acceptance.apply(report, entries)
+    timeline.ages(baseline, report)
+    timeline.check_since(baseline, report)
+    timeline.deadlines(report, rules, now())
+    report["fix_plan"] = fix_plan(report["findings"])
+    if baseline is not None:
+        if report["source"] != "Surface only":
+            report["changes"] = changes(baseline, report)
+        if "endpoints" in report:
+            report["endpoint_changes"] = endpoint.compare(baseline.get("endpoints", {}), report["endpoints"])
+        if report.get("exposure") or baseline.get("exposure"):
+            report["exposure_changes"] = exposure.compare(baseline.get("exposure", {}), report.get("exposure", {}))
+        if "surface" in report:
+            report["surface_changes"] = surface.compare(baseline.get("surface"), report["surface"])
+    timeline.resolved_ages(report)
+    report["metrics"] = timeline.metrics(report, rules)
+    return report
+
+
+def surface_run(inventory_path, data, settings, baseline=None):
+    """A report with only the attack-surface section (no SBOMs needed)."""
+    entries = acceptance.load(inventory_path, data) if inventory_path else []
+    report = dict(format=REPORT, source="Surface only", generated=now().isoformat(), fetched=None,
+                  kev_published=None, epss_date=None, gaps=[], services={}, findings=[])
+    report["surface"] = surface.collect(settings["zones"], settings["addresses"], data.get("services", []), fetch,
+                                        fetch_text, settings["max_names"])
+    return finish(report, baseline, entries, timeline.policy(data))
+
+
 def run(inventory_path=None, url=None, evidence=None, sync=False, probe=False, vantage="unspecified",
-        baseline=None, endpoints=True, sbom_errors=None):
+        baseline=None, endpoints=True, sbom_errors=None, surface_config=None):
     """Build one report. Returns (report, sync error or None)."""
+    data = read(inventory_path) if inventory_path else {}
+    rules = timeline.policy(data)
     if inventory_path:
         assets = inventory(inventory_path, sbom_errors)
-        entries = acceptance.load(inventory_path, read(inventory_path))
+        entries = acceptance.load(inventory_path, data)
     else:
         url = endpoint.endpoint_url(url)
         assets = {url: endpoint_only("unspecified", "unknown", url)}
@@ -457,15 +532,11 @@ def run(inventory_path=None, url=None, evidence=None, sync=False, probe=False, v
             reason = binding["reason"]
             report.setdefault("notices", []).append(dict(key=f"deployment:{name}:{reason}",
                                                         text=f"{name}: deployment unverified. {reason}"))
-    acceptance.apply(report, entries)
-    report["fix_plan"] = fix_plan(report["findings"])
-    if baseline is not None:
-        report["changes"] = changes(baseline, report)
-        if endpoints:
-            report["endpoint_changes"] = endpoint.compare(baseline.get("endpoints", {}), report["endpoints"])
-        if verdicts or baseline.get("exposure"):
-            report["exposure_changes"] = exposure.compare(baseline.get("exposure", {}), verdicts)
-    return report, sync_error
+    if surface_config is not None:
+        services = data.get("services", []) if inventory_path else [{"name": url, "url": url}]
+        report["surface"] = surface.collect(surface_config["zones"], surface_config["addresses"], services, fetch,
+                                            fetch_text, surface_config["max_names"])
+    return finish(report, baseline, entries, rules), sync_error
 
 
 # Display
@@ -478,7 +549,23 @@ def short(element):
     return f"{name}@{packages.unquote(p['version'])}" if p["version"] and len(p["version"]) < 40 else name
 
 
-def _finding_detail(f):
+def _age(item, generated):
+    """'open 12 days, high since 2026-11-20, due 2026-12-20, OVERDUE by 3 days' or ''."""
+    parts = []
+    if item.get("first_seen") and generated:
+        parts.append(f"open {timeline.days_between(item['first_seen'], generated)} day(s) since {item['first_seen'][:10]}")
+    elif item.get("since") and generated:
+        parts.append(f"since {item['since'][:10]}")
+    if item.get("priority_since") and item.get("priority_since") != item.get("first_seen"):
+        parts.append(f"{item['priority']} since {item['priority_since'][:10]}")
+    if item.get("due"):
+        parts.append(f"due {item['due']}")
+    if item.get("overdue_days"):
+        parts.append(f"OVERDUE by {item['overdue_days']} day(s)")
+    return ", ".join(parts)
+
+
+def _finding_detail(f, generated=None):
     print(f"  {f['priority'].upper():7} {f['service']}  {packages.label(f['package'])}  {f['advisory']}")
     if f.get("summary") and f["summary"] != f["advisory"]:
         print(f"          {f['summary']}")
@@ -490,7 +577,10 @@ def _finding_detail(f):
     if f.get("kev"):
         ransomware = " Used in ransomware campaigns." if f.get("ransomware") else ""
         print(f"          Known exploited: {', '.join(f['kev'])}.{ransomware} {' '.join(f['actions'])}")
-    if "fixed" in f:
+    if f.get("malicious"):
+        print("          Action: remove this package version, rebuild, and rotate credentials the build or "
+              "service could reach")
+    elif "fixed" in f:
         print(f"          Reported fix: {f['fixed']}" if f["fixed"] else "          Fix: no verified upgrade in this evidence")
     if f.get("related"):
         print(f"          Fixed together in: {', '.join(f['related'])}")
@@ -499,6 +589,8 @@ def _finding_detail(f):
     for key in ("acceptance_expired", "acceptance_void"):
         if f.get(key):
             print(f"          Acceptance: {key.removeprefix('acceptance_')} ({f[key]})")
+    if _age(f, generated):
+        print(f"          Age: {_age(f, generated)}")
 
 
 def display(report, show_all=False):
@@ -522,12 +614,13 @@ def display(report, show_all=False):
     findings = report["findings"]
     tally = Counter(f["priority"] for f in findings)
     accepted = report.get("accepted", [])
-    print(f"\n{len(findings)} open finding(s): " + " · ".join(f"{level} {tally.get(level, 0)}" for level in LEVELS)
-          + (f" · accepted {len(accepted)}" if accepted else ""))
+    if report["source"] != "Surface only":
+        print(f"\n{len(findings)} open finding(s): " + " · ".join(f"{level} {tally.get(level, 0)}" for level in LEVELS)
+              + (f" · accepted {len(accepted)}" if accepted else ""))
     compact, hidden = [], 0
     for f in findings:
         if show_all or f["priority"] in ("urgent", "high"):
-            _finding_detail(f)
+            _finding_detail(f, report.get("generated"))
         elif f["priority"] == "review" and len(compact) < 20:
             compact.append(f)
         else:
@@ -535,7 +628,8 @@ def display(report, show_all=False):
     for f in compact:
         fix = f" -> {f['fixed']}" if f.get("fixed") else ""
         summary = f.get("summary") if f.get("summary") != f["advisory"] else ""
-        print(f"  REVIEW  {f['service']}  {packages.label(f['package'])}{fix}  {f['advisory']}  {summary or ''}")
+        late = f" [overdue {f['overdue_days']}d]" if f.get("overdue_days") else ""
+        print(f"  REVIEW  {f['service']}  {packages.label(f['package'])}{fix}  {f['advisory']}{late}  {summary or ''}")
     if hidden:
         print(f"  … {hidden} more lower-priority finding(s); `ledger.py show REPORT --all` lists every one")
     shared = {}
@@ -544,10 +638,14 @@ def display(report, show_all=False):
     for package, services in sorted(shared.items()):
         if len(services) > 1:
             print(f"  Shared dependency: {packages.label(package)} affects {', '.join(sorted(services))}")
-    plan = [p for p in report.get("fix_plan", []) if p.get("target")]
+    plan = [p for p in report.get("fix_plan", []) if p.get("target") or p.get("remove")]
     if plan:
         print("\nFix plan")
         for number, p in enumerate(plan[:10], 1):
+            if p.get("remove"):
+                print(f"  {number}. REMOVE {packages.label(p['package'])}: malicious package in "
+                      f"{', '.join(p['services'])}")
+                continue
             levels = ", ".join(f"{level} {p['priorities'][level]}" for level in LEVELS if p["priorities"].get(level))
             rest = f"; {p['unfixed']} without a verified fix" if p["unfixed"] else ""
             print(f"  {number}. {packages.label(p['package'])} -> {p['target']}: clears {p['advisories']} "
@@ -569,7 +667,9 @@ def display(report, show_all=False):
         for key, value in obs["checks"].items():
             mark = f" (accepted by {value['accepted']['by']} until {value['accepted']['expires']})" \
                 if value.get("accepted") else ""
-            print(f"  {value['state'].upper()}  {key}  {value['detail']}{mark}")
+            when = f" ({_age(value, report.get('generated'))})" if value["state"] != "pass" and _age(
+                value, report.get("generated")) else ""
+            print(f"  {value['state'].upper()}  {key}  {value['detail']}{mark}{when}")
             if value["action"] and not value.get("accepted"):
                 print(f"    {value['action']}")
     if report.get("exposure"):
@@ -582,8 +682,12 @@ def display(report, show_all=False):
                 print(f"    Evidence: {item}")
             if chk.get("action") and not chk.get("accepted"):
                 print(f"    {chk['action']}")
+    if report.get("surface"):
+        display_surface(report["surface"], report.get("generated"))
     for row in report.get("endpoint_changes", []):
         print("  Endpoint change: {service} {check} {before} -> {after}".format(**row))
+    for row in report.get("surface_changes", []):
+        print("  " + notify.surface_line(row))
     for row in report.get("exposure_changes", []):
         print("  Exposure change: {service} {before} -> {after}".format(**row))
     if report.get("notices"):
@@ -594,6 +698,55 @@ def display(report, show_all=False):
         print(f"\n{len(report['changes'])} finding change(s)")
         for row in report["changes"]:
             print("  " + notify.change_line(row))
+    if report.get("metrics"):
+        display_metrics(report["metrics"], report["source"] != "Surface only")
+
+
+def display_surface(section, generated):
+    sources = sorted({s for k, v in section.get("sources", {}).items() if not k.endswith(" errors") for s in v})
+    print(f"\nSurface: {', '.join(section['zones']) or 'addresses only'}"
+          + (f" (certificate logs: {', '.join(sources)})" if sources else ""))
+    for gap in section.get("gaps", []):
+        print(f"  COVERAGE  {gap}")
+    tally = Counter(h["status"] for h in section["hosts"])
+    if section["hosts"]:
+        print("  Hostnames: " + ", ".join(f"{tally[s]} {s}" for s in ("tracked", "live", "historical", "unresolved")
+                                          if tally[s]))
+    for h in section["hosts"]:
+        if h["status"] in ("tracked", "live"):
+            wildcard = " (wildcard certificate)" if h["wildcard"] else ""
+            print(f"    {h['status']:9} {h['host']}  {', '.join(h['addresses']) or 'no address'}{wildcard}")
+    for a in section["addresses"]:
+        ports = ", ".join(map(str, a["ports"])) or "none reported"
+        note = f"  shared: {a['shared']}" if a.get("shared") else f"  ({a['note']})" if a.get("note") else ""
+        print(f"    {a['address']:39} ports {ports}{note}")
+    for f in section["findings"]:
+        mark = f" (accepted by {f['accepted']['by']} until {f['accepted']['expires']})" if f.get("accepted") else ""
+        print(f"  {f['priority'].upper():7} {f['target']}  {f['id']}  {f['detail']}{mark}")
+        if not f.get("accepted"):
+            print(f"          {f['action']}")
+            if _age(f, generated):
+                print(f"          Age: {_age(f, generated)}")
+
+
+def display_metrics(m, dependencies=True):
+    print("\nTime to fix")
+    deadlines = ", ".join(f"{level} {m['deadlines'][level]} days" for level in LEVELS
+                          if m.get("deadlines", {}).get(level) is not None)
+    open_counts = ", ".join(f"{level} {m['open'][level]}" + (f" (oldest {m['oldest_open_days'][level]} days)"
+                                                             if level in m.get("oldest_open_days", {}) else "")
+                            for level in LEVELS if m.get("open", {}).get(level))
+    if dependencies:
+        print(f"  Open findings: {open_counts or 'none'}")
+    overdue = ", ".join(f"{level} {m['overdue'][level]}" for level in LEVELS if m.get("overdue", {}).get(level))
+    print(f"  Overdue: {overdue or 'none'}  (deadlines: {deadlines or 'none'})")
+    for row in m.get("fixed_this_run", []):
+        print(f"  Fixed: {row['advisory']} in {packages.label(row['package'])} on {row['service']} after "
+              f"{row['days_open']} day(s)")
+    if m.get("time_to_fix"):
+        stats = "; ".join(f"{level} {s['fixed']} fixed, median {s['median_days']:g} days"
+                          for level in LEVELS if (s := m["time_to_fix"].get(level)))
+        print(f"  Last {timeline.HISTORY_DAYS} days: {stats}")
 
 
 # Commands
@@ -605,6 +758,7 @@ def gate(report, fail_on, require_complete=False, sync_error=None):
         unknown_endpoint = any(c["state"] == "unknown" for obs in report.get("endpoints", {}).values()
                                for c in obs["checks"].values())
         unknown_exposure = any(e["check"]["state"] == "unknown" for e in report.get("exposure", {}).values())
+        gaps = gaps or bool((report.get("surface") or {}).get("gaps"))
         if gaps or unknown_endpoint or unknown_exposure or sync_error:
             print("Evidence incomplete; inspect coverage gaps, pending findings and unknown checks.", file=sys.stderr)
             return 4
@@ -652,19 +806,25 @@ def watch(args):
         sbom_errors = sbomgen.generate_all(args.inventory, data, args.tool, preserve_bound=True) if args.refresh_sbom else {}
         latest, notified = state / "latest.json", state / "notified.json"
         baseline = read(latest) if latest.exists() else None
+        settings = surface_settings(data, args.zone, args.address) if args.surface else None
         report, sync_error = run(inventory_path=args.inventory, sync=True, probe=args.check_exposure,
-                                 vantage=args.vantage, baseline=baseline, sbom_errors=sbom_errors)
+                                 vantage=args.vantage, baseline=baseline, sbom_errors=sbom_errors,
+                                 surface_config=settings)
         if sync_error and baseline:
             # Keep the last good findings so the next successful run does not report them all as new.
             report.update(findings=baseline.get("findings", []), accepted=baseline.get("accepted", []),
                           fix_plan=baseline.get("fix_plan", []), changes=[], pending_findings=baseline.get("pending_findings", []),
                           carried_forward=baseline.get("carried_forward", baseline["generated"]))
+            rules = timeline.policy(data)
+            timeline.deadlines(report, rules, now())
+            report["metrics"] = timeline.metrics(report, rules)
         sent = set(read(notified)) if notified.exists() else set()
         text, remember = notify.compose(report, baseline is None, args.alert_on, sent)
         print(text or "No changes since the last run.")
         if text:
             deliver(text, report, args)  # raises before state advances, so a failed alert is retried
         if not (sync_error and baseline is None):
+            report["metrics"]["time_to_fix"] = timeline.record_fixes(state / "fixes.jsonl", report)
             save(latest, report)
             history = state / "history"
             history.mkdir(exist_ok=True)
@@ -734,7 +894,20 @@ def main():
     watch_cmd.add_argument("--webhook-format", choices=["generic", "slack", "discord"], default="generic")
     watch_cmd.add_argument("--keep", type=int, default=30, help="reports to keep in the history (default 30)")
     watch_cmd.add_argument("--fail-on", choices=LEVELS)
-    for cmd in (audit, run_cmd, watch_cmd):
+    surface_cmd = subs.add_parser("surface", help="hostnames from certificate logs and ports Shodan reports, "
+                                                  "compared with the inventory")
+    surface_cmd.add_argument("--inventory", type=Path)
+    surface_cmd.add_argument("--previous", type=Path)
+    surface_cmd.add_argument("--out", type=Path)
+    surface_cmd.add_argument("--fail-on", choices=LEVELS)
+    for cmd in (audit, watch_cmd):
+        cmd.add_argument("--surface", action="store_true",
+                         help="add the attack-surface check (certificate logs, public DNS, Shodan InternetDB)")
+    for cmd in (audit, watch_cmd, surface_cmd):
+        cmd.add_argument("--zone", action="append", default=[], help="a domain you own; repeatable")
+        cmd.add_argument("--address", action="append", default=[],
+                         help="a public IP address you own, or 'auto' for this machine's; repeatable")
+    for cmd in (audit, run_cmd, watch_cmd, surface_cmd):
         cmd.add_argument("--require-complete", action="store_true", help="exit 4 for incomplete evidence")
     bind = subs.add_parser("bind", help="record a built release ID and the SHA-256 of its SBOM")
     bind.add_argument("--release-id", required=True)
@@ -799,6 +972,17 @@ def main():
         if args.keep < 1:
             raise ValueError("--keep must be at least 1")
         return watch(args)
+    if args.command == "surface":
+        data = read(args.inventory) if args.inventory else {}
+        inputs = {p.resolve() for p in (args.inventory, args.previous) if p}
+        if args.out and args.out.resolve() in inputs:
+            raise ValueError("output would overwrite an input file")
+        report = surface_run(args.inventory, data, surface_settings(data, args.zone, args.address),
+                             read(args.previous) if args.previous else None)
+        if args.out:
+            save(args.out, report)
+        display(report)
+        return gate(report, args.fail_on, args.require_complete)
 
     inventory_path = getattr(args, "inventory", None)
     inputs = [p for p in (inventory_path, getattr(args, "evidence", None), getattr(args, "previous", None)) if p]
@@ -828,9 +1012,11 @@ def main():
         if (evidence is None and not args.sync and inventory_path
                 and any(a["packages"] for a in inventory(inventory_path, sbom_errors).values())):
             parser.error("choose --evidence FILE or --sync for advisory lookups")
+        settings = surface_settings(read(inventory_path) if inventory_path else {}, args.zone, args.address) \
+            if args.surface else None
         report, sync_error = run(inventory_path=inventory_path, url=args.url, evidence=evidence, sync=args.sync,
                                  probe=args.check_exposure, vantage=args.vantage, baseline=baseline,
-                                 sbom_errors=sbom_errors)
+                                 sbom_errors=sbom_errors, surface_config=settings)
     if args.out:
         save(args.out, report)
     display(report, args.all)

@@ -11,6 +11,9 @@ What it does that dependency scanners usually don't:
 - **Plans the fix.** One upgrade per package, ordered by the most serious finding it clears: "lodash 4.17.20 -> 4.17.21 clears 4 advisories".
 - **Keeps a ledger of accepted risks.** Each acceptance records who, why and until when. It expires back into the open list, and it stops applying the day the vulnerability lands in CISA KEV. Accepted risks export as CycloneDX VEX.
 - **Watches and alerts on change only.** A scheduled run sends Telegram or webhook messages when something new appears, gets worse, recovers or needs a decision. Nothing is sent when nothing changed.
+- **Flags malicious packages.** Hijacked and typo-squatted packages (OSV `MAL-` records and GitHub malware advisories) are urgent on every service, with "remove it" instead of an upgrade.
+- **Maps the attack surface from public sources.** Hostnames from certificate logs and ports Shodan has reported on your addresses are compared with the inventory, so forgotten subdomains and unexpected open ports become findings. Nothing connects to your hosts.
+- **Tracks time to fix.** Every finding keeps its first-seen date across releases and upgrades. Deadlines per priority (7, 30 and 90 days by default) produce an alert once when passed, and a fix log reports median days to fix.
 - **One finding per vulnerability.** GitHub, PyPI, Debian and NVD identifiers for the same CVE are merged. A Debian security notice that bundles several CVEs is shown as "fixed together in" each one.
 
 ## Quick start
@@ -51,6 +54,8 @@ The synthetic example puts the same package in a public storefront and a private
 | `sbom` | A CycloneDX JSON file, relative to the inventory. |
 | `source` / `image` | Instead of `sbom`: a directory or container image for `ledger.py sbom`. The SBOM is written to `.ledger/sbom/` next to the inventory. |
 
+Top-level `surface` (`{"zones": ["example.com"], "addresses": ["auto"]}`) configures the attack-surface check, and `deadlines` (`{"urgent": 7, "high": 30, "review": 90, "low": null}`) overrides the default fix deadlines in days; `null` means no deadline.
+
 Every entry needs a `url`, an SBOM or a source. Top-level `accepted` holds accepted risks, either as a list or as a path to a JSON file (see below).
 
 ## Commands
@@ -66,6 +71,7 @@ Every entry needs a `url`, an SBOM or a source. Top-level `accepted` holds accep
 | `show REPORT` | None | Prints a saved report. `--all` lists every finding in full. |
 | `vex REPORT --out FILE` | None | Exports one service's findings and decisions as a CycloneDX 1.6 VEX document. |
 | `discover --zone Z --records FILE` | None | Compares a Route 53 or Cloudflare DNS export with the inventory to find hosts nobody tracks. |
+| `surface [--inventory FILE] --zone Z --address auto` | crt.sh, Cert Spotter, Cloudflare/Google DNS, Shodan InternetDB | Attack surface from public sources, without SBOMs. `audit` and `watch` take `--surface` to include it. |
 | `watch INVENTORY --state DIR` | As audit, plus your alert channel | A scheduled run that alerts only on change. |
 
 `audit` and `watch` take `--vantage internal|external` to record where the run came from. `--refresh-sbom` regenerates SBOMs before an audit; `watch` regenerates them by default (`--no-refresh-sbom` turns that off).
@@ -106,6 +112,7 @@ The first rule that applies wins.
 
 | Evidence | Internet-facing | Not internet-facing |
 | --- | --- | --- |
+| Malicious package (OSV `MAL-` or GitHub malware advisory, CWE-506) | urgent | urgent |
 | Listed in CISA KEV (known exploited) | urgent | high |
 | Debian rates the issue unimportant for its packages | low | low |
 | Critical or high severity | high | review |
@@ -135,6 +142,25 @@ A KEV match establishes known exploitation in the wild, and a KEV entry linked t
 
 Services without a URL are listed as "not verified".
 
+## Malicious packages
+
+OSV publishes the OpenSSF malicious-packages feed as `MAL-` records, and GitHub publishes malware advisories with weakness CWE-506 (embedded malicious code). Either one makes a finding urgent regardless of exposure, merges with the other into one finding per package, and puts "REMOVE" at the top of the fix plan. A malicious package means code you did not write ran at install or run time: remove the version, rebuild from a clean state, and rotate the credentials that the build or service could reach. An acceptance does not cover a malicious finding unless it says `"covers_malicious": true` (for example a research fixture).
+
+## Attack surface
+
+`ledger.py surface` (or `--surface` on `audit` and `watch`) answers two questions from public data only:
+
+1. **Which hostnames exist under my domains?** Certificate transparency logs (crt.sh and Cert Spotter; either one is enough, and both are tried) list every name a public certificate was issued for. Each name is resolved through public DNS. A name that resolves publicly but is in no inventory entry is a review finding; one that resolves to a private address is low ("internal names in public DNS"). Names that no longer resolve are listed as historical.
+2. **Which ports has the internet seen open on my addresses?** Shodan InternetDB reports the ports Shodan's own scanners observed on each address behind those names, plus any `addresses` you list. `auto` means this machine's public address, read from Cloudflare's trace page; behind a VPN that is the VPN's address. A port that no inventory URL explains is a finding. Its priority depends on the service:
+
+| Ports | Priority |
+| --- | --- |
+| Usually unauthenticated or directly exploitable: Telnet, SMB, Docker API, Redis, MongoDB, Elasticsearch, Memcached, etcd, CouchDB, Kubelet, Cisco Smart Install | urgent |
+| Remote administration, databases and device management: SSH, RDP, VNC, FTP, SNMP, MySQL, PostgreSQL, SQL Server, Kubernetes API, TR-069 and others | high |
+| Anything else | review |
+
+Shodan's observations can be days or weeks old, so a finding says "Shodan reported", not "is open". Addresses Shodan tags as CDN, VPN, proxy or Tor, or that serve hostnames from three or more other domains, are treated as shared and raise no port findings: their ports describe the provider, not you. An address Shodan tags as compromised or malware is urgent. Accept an intended port with `{"service": "*", "id": "port/22", ...}` (the service is the address, or `*` for any), and an intended hostname with `"id": "untracked"`. Certificate-log or lookup failures are coverage gaps, so `--require-complete` exits 4 when the surface could not be checked. Use it for domains and addresses you own.
+
 ## Accepted risks and VEX
 
 ```json
@@ -158,6 +184,12 @@ Endpoint acceptances apply per service, including when several services share a 
 ## Fix plan
 
 For each package, the planner compares candidate fixed releases against the saved OSV ranges and affected versions, including reintroductions and records merged under a shared advisory ID. It recommends the lowest common verified candidate and reports how many advisories it clears. When individual fixes conflict, it withholds the combined recommendation. Older evidence files can still show an individual reported fix. Run `sync` again to collect the ranges required for a verified plan. Debian and Ubuntu versions are compared with dpkg's rules. Other ecosystems use a careful heuristic, so check the target against the package's own release notes before upgrading across a major version.
+
+## Time to fix
+
+Each finding records `first_seen` and `priority_since`. They carry across runs through the same matching as release tracking, so an upgrade that is still affected keeps its original age. A finding's deadline counts from when it reached its current priority: urgent 7 days, high 30, review 90 and low none, unless the inventory sets `deadlines`. Failing endpoint, exposure and surface checks keep a `since` date and the same deadlines. Reports show the age, the due date and how many days an item is overdue. Urgent and high items produce a notice, and so an alert, once when they pass their deadline. Review and low items are counted but not alerted.
+
+When a finding disappears with complete evidence, the change shows how long it was open. `watch` appends each fix to `fixes.jsonl` in the state directory and reports the number fixed and the median days to fix per priority over the last 365 days. A run needs `--previous` (or `watch`'s saved state) to know earlier dates; without one, every finding starts today.
 
 ## Watching and alerts
 
@@ -198,6 +230,10 @@ Coverage messages identify missing lookups and stale timestamps. The freshness w
 | `audit`, `watch` | Your endpoints | One HEAD (or GET) request each |
 | `watch` | Telegram or your webhook | Alert text |
 | `sbom` with `image` | The image's registry | Image pulls |
+| `surface`, `--surface` | crt.sh and Cert Spotter | Your zone names |
+| `surface`, `--surface` | Cloudflare or Google DNS | Hostnames found in certificate logs |
+| `surface`, `--surface` | Shodan InternetDB | The public addresses behind those names, and addresses you list |
+| `--address auto` | Cloudflare | One request to its trace page, which reveals this machine's public address to Cloudflare |
 
 Provider specifications: [OSV](https://google.github.io/osv.dev/post-v1-query/), [CISA KEV](https://github.com/cisagov/kev-data), [FIRST EPSS](https://www.first.org/epss/api), [CycloneDX](https://cyclonedx.org/docs/1.6/json/), [Shodan InternetDB](https://internetdb.shodan.io/docs).
 
