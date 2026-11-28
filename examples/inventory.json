@@ -1,0 +1,4 @@
+{"services":[
+  {"name":"storefront","owner":"web-team","exposure":"public","sbom":"demo.cdx.json"},
+  {"name":"receipt-worker","owner":"payments","exposure":"private","sbom":"demo.cdx.json"}
+]}

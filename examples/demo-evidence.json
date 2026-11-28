@@ -1,0 +1,5 @@
+{
+  "format":"exposure-evidence/1","source":"Synthetic offline demo","fetched":"2026-11-27T12:00:00Z","kev_published":"2026-11-27T10:00:00Z",
+  "kev":{"DEMO-CVE-1":"Apply the example vendor update."},
+  "packages":{"pkg:npm/demo-renderer@1.0.0":[{"id":"DEMO-1","aliases":["DEMO-CVE-1"],"summary":"Simulated renderer advisory"}]}
+}
