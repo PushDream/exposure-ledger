@@ -1,34 +1,38 @@
 # Exposure Ledger
 
-Check a web service from the machine running the CLI, identify DNS records missing from your inventory, and prioritize published dependency advisories across deployed services. Python 3.11 or newer is sufficient.
+Find out which known vulnerabilities in your deployed services matter first, and why. The ledger reads each service's SBOM, looks up published advisories (OSV), known exploitation (CISA KEV) and exploitation likelihood (FIRST EPSS), checks the service's endpoint, and **verifies whether the service is actually reachable from the internet instead of trusting its label**. Every priority comes with the rule that produced it, and every gap in coverage is reported rather than read as "all clear".
 
-## Check one endpoint
+Python 3.11 or newer. Standard library only. Reports, comparisons and VEX export work offline.
 
-Replace the example hostname with a service you operate. A bare hostname selects HTTPS. A URL can specify a port and health-check path.
+What it does that dependency scanners usually don't:
 
-```sh
-python3 ledger.py audit --url https://your-service.example/health --out first.json
-python3 ledger.py audit --url https://your-service.example/health --previous first.json --out latest.json
-python3 ledger.py show latest.json
+- **Proves exposure.** Public DNS, Shodan's scan history and an optional external vantage point show whether a service labelled "private" answers from the internet. A mismatch is its own urgent finding, and proven exposure ranks the service's vulnerabilities as internet-facing.
+- **Explains every priority.** For example: "high severity (CVSS 7.5), internet-facing; EPSS 31% chance of exploitation within 30 days".
+- **Plans the fix.** One upgrade per package, ordered by the most serious finding it clears: "lodash 4.17.20 -> 4.17.21 clears 4 advisories".
+- **Keeps a ledger of accepted risks.** Each acceptance records who, why and until when. It expires back into the open list, and it stops applying the day the vulnerability lands in CISA KEV. Accepted risks export as CycloneDX VEX.
+- **Watches and alerts on change only.** A scheduled run sends Telegram or webhook messages when something new appears, gets worse, recovers or needs a decision. Nothing is sent when nothing changed.
+- **One finding per vulnerability.** GitHub, PyPI, Debian and NVD identifiers for the same CVE are merged. A Debian security notice that bundles several CVEs is shown as "fixed together in" each one.
+
+## Quick start
+
+Describe your services in `local/inventory.json`. A `source` (a project directory, relative to the inventory) or an `image` (a container image) lets the ledger create the SBOM with [Trivy](https://trivy.dev) or [Syft](https://github.com/anchore/syft). An existing CycloneDX JSON file can be given as `sbom` instead.
+
+```json
+{
+  "services": [
+    {"name": "storefront", "owner": "web", "exposure": "public", "url": "https://shop.example.com/health", "source": "../storefront"},
+    {"name": "worker", "owner": "payments", "exposure": "private", "image": "ghcr.io/example/worker:1.8.2"}
+  ]
+}
 ```
 
-The report records the connected peer IP, HTTP status, negotiated TLS version, verified certificate expiry and presence of a positive HSTS max-age. Redirects are recorded at the configured endpoint. The client sends HEAD and retries with GET if the service returns 405 or 501. It reads response headers and closes the connection. The TLS check uses the local trust store. A failed connection leaves unobserved checks marked unknown.
-
-A successful request confirms reachability from the machine that ran it. Run the CLI from the network whose perspective you need. Supply the service's public or private classification in your inventory when ranking dependency findings.
-
-## Find gaps in your DNS inventory
-
-Use a complete Route 53 list-resource-record-sets JSON export or a single-page Cloudflare DNS records API response. This command runs offline and accepts an optional monitoring inventory.
-
 ```sh
-python3 ledger.py discover --zone example.test --records examples/dns-records.json --inventory examples/inventory.json
+python3 ledger.py sbom local/inventory.json
+python3 ledger.py audit --inventory local/inventory.json --sync --check-exposure --out local/audit.json
+python3 ledger.py show local/audit.json --all
 ```
 
-The bundled example finds an untracked assets hostname and a tracked storefront. Discovery groups A, AAAA and CNAME records within the supplied zone, including Route 53 aliases, and labels wildcard records separately. A configured-only name may be covered by a wildcard or another DNS view. The export describes DNS configuration. Endpoint checks establish whether a particular web service responds.
-
-## Try the offline demo
-
-Use Python 3.11 or newer. The CLI uses the standard library.
+Try it without any network access:
 
 ```sh
 python3 ledger.py report examples/inventory.json --evidence examples/demo-evidence.json
@@ -37,53 +41,130 @@ python3 -m unittest -v
 
 The synthetic example puts the same package in a public storefront and a private receipt worker. The storefront gets urgent priority and the worker gets high priority. The report shows an SBOM dependency path for each and names both services under the shared dependency. Example identifiers and advisories are fictional.
 
-## Check a deployment
+## Inventory
 
-Create a local directory for inventories, SBOMs, evidence and reports. Copy your deployed release's CycloneDX JSON into it. Start with this content in `local/inventory.json`.
+| Field | Meaning |
+| --- | --- |
+| `name`, `owner` | Required. Names must be unique. |
+| `exposure` | Required. `public`, `private` or `unknown`. This is the label the exposure check verifies. |
+| `url` | Optional endpoint for HTTP and TLS checks and the exposure check. A bare hostname selects HTTPS. |
+| `sbom` | A CycloneDX JSON file, relative to the inventory. |
+| `source` / `image` | Instead of `sbom`: a directory or container image for `ledger.py sbom`. The SBOM is written to `.ledger/sbom/` next to the inventory. |
+
+Every entry needs a `url`, an SBOM or a source. Top-level `accepted` holds accepted risks, either as a list or as a path to a JSON file (see below).
+
+## Commands
+
+| Command | Network | Does |
+| --- | --- | --- |
+| `sbom INVENTORY` | Only to pull images you name | Generates SBOMs with Trivy (preferred) or Syft. `--tool` chooses. |
+| `sync INVENTORY --out FILE` | OSV, FIRST, GitHub | Saves advisory, KEV and EPSS evidence. A failed sync leaves the previous evidence file intact. |
+| `report INVENTORY --evidence FILE` | None | Analyzes saved evidence. `--previous` compares with an earlier report. |
+| `audit --inventory FILE` or `audit --url HOST` | Endpoints; with `--sync` the feeds; with `--check-exposure` DNS and Shodan | Endpoint checks plus findings in one report. `--fail-on` exits 3 at that priority or above. |
+| `show REPORT` | None | Prints a saved report. `--all` lists every finding in full. |
+| `vex REPORT --out FILE` | None | Exports one service's findings and decisions as a CycloneDX 1.6 VEX document. |
+| `discover --zone Z --records FILE` | None | Compares a Route 53 or Cloudflare DNS export with the inventory to find hosts nobody tracks. |
+| `watch INVENTORY --state DIR` | As audit, plus your alert channel | A scheduled run that alerts only on change. |
+
+`audit` and `watch` take `--vantage internal|external` to record where the run came from. `--refresh-sbom` regenerates SBOMs before an audit; `watch` regenerates them by default (`--no-refresh-sbom` turns that off).
+
+## How priorities are decided
+
+The first rule that applies wins.
+
+| Evidence | Internet-facing | Not internet-facing |
+| --- | --- | --- |
+| Listed in CISA KEV (known exploited) | urgent | high |
+| Debian rates the issue unimportant for its packages | low | low |
+| Critical or high severity | high | review |
+| Medium or unknown severity | review | low |
+| Low severity | low | low |
+
+An EPSS score of 10% or more raises a review or low finding by one level. Only KEV and exposure mismatches reach urgent.
+
+Severity is the highest CVSS 3.x base score the ledger can compute from the advisory's vector; failing that, GitHub's or Ubuntu's severity label. A service counts as internet-facing when its label is `public` or the exposure check proves it is reachable.
+
+A KEV match establishes known exploitation in the wild, and a KEV entry linked to ransomware campaigns is shown as such. Whether a particular service runs the affected code still needs review.
+
+## Exposure evidence
+
+`--check-exposure` asks three questions for each endpoint and records the answers with the report:
+
+1. **Where does the internet resolve this name?** Public DNS over HTTPS (Cloudflare, falling back to Google). A name that resolves only to private addresses, or not at all, is "not public".
+2. **Has anyone on the internet seen this port open?** [Shodan InternetDB](https://internetdb.shodan.io), which lists the ports Shodan's own scanners found open on an address. The ledger scans nothing itself. Shodan's data can be days old, and on shared hosting or a CDN it describes the shared address.
+3. **Did the service answer a request from outside?** A run with `--vantage external` (for example a scheduled CI job) that gets an HTTP response proves reachability directly.
+
+| Label | Evidence | Result |
+| --- | --- | --- |
+| private | internet-reachable | **urgent**: restrict access or relabel |
+| private | publicly resolvable | **high**: confirm it is firewalled or remove the record |
+| unknown | reachable or resolvable | review: label it |
+| public | not public | review: the label may be stale |
+
+Services without a URL are listed as "not verified".
+
+## Accepted risks and VEX
 
 ```json
-{
-  "services": [
-    {"name": "checkout", "owner": "payments", "exposure": "public", "url": "https://checkout.example/health", "sbom": "checkout.cdx.json"}
-  ]
-}
+"accepted": [
+  {"service": "home-page", "id": "hsts", "reason": "GitHub Pages cannot send an HSTS header",
+   "by": "owusu", "expires": "2027-05-31"},
+  {"service": "worker", "id": "CVE-2024-35195", "package": "pkg:pypi/requests", "status": "not_affected",
+   "justification": "code_not_reachable", "reason": "We never pass verify=False", "by": "payments", "expires": "2027-02-28"}
+]
 ```
 
-SBOM paths are relative to the inventory file. Use a unique service name for each deployment you want tracked. The online sync submits the supported package URLs, including names and versions, to OSV and downloads CISA's catalog from its GitHub mirror. Package names can disclose private dependencies. Reporting and comparisons work entirely offline.
+- `id` matches any identifier of a finding (CVE, GHSA, distribution ID) or a check name (`hsts`, `expiry`, `response`, `certificate`, `https`, `exposure`).
+- `service` can be `*`. `package` limits an acceptance to one package, or one exact version if it includes one.
+- `reason`, `by` and `expires` are required. Acceptances within 14 days of expiry produce a notice. Expired ones return the finding to the open list.
+- An acceptance stops applying when the vulnerability appears in CISA KEV, unless it says `"covers_kev": true`.
+- An acceptance that matches nothing produces a notice, so stale decisions get cleaned up.
+- `status: "not_affected"` needs a CycloneDX justification and exports as `not_affected`. Plain acceptances export as `exploitable` with response `will_not_fix`. Open findings export as `in_triage`. VEX entries point back into the original SBOM by BOM-Link when the SBOM has a serial number.
+
+Accepted findings and checks do not count for `--fail-on` or alerts.
+
+## Fix plan
+
+Each report ends with one upgrade per package: the lowest version that clears every advisory with a published fix, how many advisories that clears at each priority, and how many have no fix yet. Debian and Ubuntu versions are compared with dpkg's rules. Other ecosystems use a careful heuristic, so check the target against the package's own release notes before upgrading across a major version.
+
+## Watching and alerts
 
 ```sh
-python3 ledger.py sync local/inventory.json --out local/evidence.json
-python3 ledger.py report local/inventory.json --evidence local/evidence.json --out local/first.json
+# every morning at 07:00 (crontab)
+0 7 * * * cd /path/to/ledger && TELEGRAM_BOT_TOKEN=... TELEGRAM_CHAT_ID=... \
+  python3 ledger.py watch local/inventory.json --state local/state --check-exposure --telegram
 ```
 
-To collect a combined report, run the following command with your configured service URLs. An inventory entry can supply a URL, an SBOM, or both. Each endpoint result and package finding uses the service identity in that entry.
+The first run sends a baseline. Later runs send a message only for new or raised findings at `--alert-on` priority or above (default high), resolved ones, endpoint and exposure state changes, and notices such as expiring acceptances. Each notice is sent once.
 
-```sh
-python3 ledger.py audit --inventory local/inventory.json --evidence local/evidence.json --out local/audit.json --fail-on high
-```
+- Webhooks: `--webhook URL` or `EXPOSURE_LEDGER_WEBHOOK`, with `--webhook-format generic|slack|discord`.
+- If the alert cannot be delivered, the state is not advanced, so the next run tries again.
+- If the advisory feeds fail, the last good findings are kept, endpoint results still update, and the outage is reported once.
+- `--state DIR` keeps `latest.json`, the last `--keep` reports (default 30) and the notices already sent. A lock prevents overlapping runs.
 
-Use `--sync` in place of `--evidence FILE` to fetch advisories in the same run. If a feed fails during a combined audit, the CLI saves available endpoint observations, marks the advisory coverage gap and exits 1. The separate sync command preserves the last complete evidence file.
+To prove external reachability, run the same inventory from outside your network, for example a scheduled GitHub Actions job with `--vantage external`.
 
-For automated checks, `--fail-on` accepts urgent, high or review and returns exit code 3 when a check meets the threshold. A certificate verification failure, expiry within 14 days, a server error or an unavailable endpoint receives high priority. Cleartext HTTP, a missing positive HSTS max-age or a 4xx response receives review priority. A 401 or 403 can be intentional. Without a gate, completed observations exit 0 even if an endpoint is down. Use `--previous` with the same evidence source for endpoint state transitions and dependency finding changes.
+## Coverage
 
-After a release, update the SBOM, repeat the sync, then compare snapshots.
+- **Language packages:** npm, PyPI, Maven, Go, NuGet, RubyGems, Cargo, Composer, Hex, Pub and Swift. Package URL qualifiers such as `?type=jar` are accepted.
+- **Linux distributions:** Debian, Ubuntu and Alpine packages, looked up by source package and release from Trivy or Syft SBOMs.
+- **Not covered:** RPM-based distributions, CocoaPods, Conan and GitHub Actions. These appear in the report as a single coverage line per reason, with examples, instead of silently passing.
 
-```sh
-python3 ledger.py report local/inventory.json --evidence local/evidence.json --previous local/first.json --out local/current.json
-```
+The dependency path shows one shortest declared route from the SBOM root when the graph supplies one.
 
-## Reading the results
+Coverage messages identify missing lookups and stale timestamps. The freshness windows are seven days for the evidence fetch and thirty days for the SBOM and the KEV catalog. Comparisons match findings by any shared identifier, so a CVE assigned later to a GitHub advisory is not reported as new. A disappearance is labelled "coverage uncertain" when that package's lookup, the SBOM or the evidence is incomplete; "no longer observed" otherwise.
 
-| Priority | Evidence |
-| --- | --- |
-| Urgent | Public service with an advisory linked to a CISA KEV entry |
-| High | Any other KEV match, or another advisory on a public service |
-| Review | Other advisory matches on private services or services of unknown exposure |
+## What leaves your machine
 
-A KEV match establishes known exploitation of the vulnerability in the wild. Whether a particular service executes the affected code still needs review. Follow the advisory and CISA action, update the dependency, and compare the next release. The dependency path shows one shortest declared route from the SBOM root when the graph supplies one. Additional aliases can cause overlapping advisories from different providers.
+| Step | Sent to | What |
+| --- | --- | --- |
+| `sync`, `--sync` | OSV (Google) | Package names and versions; private package names can disclose internal dependencies |
+| `sync`, `--sync` | FIRST | CVE identifiers found for your packages |
+| `sync`, `--sync` | GitHub | A download of CISA's KEV catalog; nothing about you |
+| `--check-exposure` | Cloudflare or Google DNS | Endpoint hostnames |
+| `--check-exposure` | Shodan InternetDB | Public IP addresses of your endpoints |
+| `audit`, `watch` | Your endpoints | One HEAD (or GET) request each |
+| `watch` | Telegram or your webhook | Alert text |
+| `sbom` with `image` | The image's registry | Image pulls |
 
-The reader handles nested CycloneDX components with versioned, unqualified package URLs for npm, PyPI, Maven, Go, NuGet, RubyGems, Cargo, and Composer. Other components appear as coverage gaps. A missing dependency edge leaves the path unknown. Results depend on SBOM completeness and OSV coverage.
-
-Coverage messages identify missing lookups and absent or stale timestamps. The freshness windows are seven days for the evidence fetch and thirty days for the SBOM and catalog publication. Diffs track service, exact package version and advisory ID. An upgrade can produce both a disappearance and a new match. A disappearance with missing or stale coverage is labeled “coverage uncertain.” A failed sync leaves any previous evidence file intact.
-
-Provider specifications are available from [OSV](https://google.github.io/osv.dev/post-v1-query/), [CISA](https://github.com/cisagov/kev-data), and [CycloneDX](https://cyclonedx.org/docs/1.6/json/).
+Provider specifications: [OSV](https://google.github.io/osv.dev/post-v1-query/), [CISA KEV](https://github.com/cisagov/kev-data), [FIRST EPSS](https://www.first.org/epss/api), [CycloneDX](https://cyclonedx.org/docs/1.6/json/), [Shodan InternetDB](https://internetdb.shodan.io/docs).

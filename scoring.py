@@ -1,0 +1,272 @@
+"""Severity, exploitation likelihood, fixed versions and the priority rules.
+
+Every priority comes with a one-line reason so a reader can check the rule that produced it.
+"""
+from functools import cmp_to_key
+import math
+import re
+
+LEVELS = ["urgent", "high", "review", "low"]
+SEVERITY_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "none": 0, "unknown": -1}
+CVE = re.compile(r"CVE-\d{4}-\d{4,}", re.I)
+EPSS_RAISE = 0.10  # a 10% chance of exploitation within 30 days raises a finding one level
+
+_AV = dict(N=0.85, A=0.62, L=0.55, P=0.2)
+_AC = dict(L=0.77, H=0.44)
+_UI = dict(N=0.85, R=0.62)
+_CIA = dict(H=0.56, L=0.22, N=0.0)
+_LABELS = {"critical": "critical", "high": "high", "important": "high", "moderate": "medium",
+           "medium": "medium", "low": "low", "negligible": "low", "unimportant": "low", "none": "none"}
+
+
+def _roundup(value):
+    whole = round(value * 100000)
+    return whole / 100000.0 if whole % 10000 == 0 else (math.floor(whole / 10000) + 1) / 10.0
+
+
+def cvss3(vector):
+    """CVSS 3.0/3.1 base score from a vector string, or None if it is not a complete v3 vector."""
+    if not isinstance(vector, str) or not vector.startswith(("CVSS:3.0/", "CVSS:3.1/")):
+        return None
+    metrics = dict(part.split(":", 1) for part in vector.split("/")[1:] if ":" in part)
+    try:
+        scope = metrics["S"]
+        if scope not in ("U", "C"):
+            return None
+        pr = {"N": 0.85, "L": 0.68 if scope == "C" else 0.62, "H": 0.5 if scope == "C" else 0.27}[metrics["PR"]]
+        iss = 1 - math.prod(1 - _CIA[metrics[k]] for k in "CIA")
+        impact = 6.42 * iss if scope == "U" else 7.52 * (iss - 0.029) - 3.25 * (iss - 0.02) ** 15
+        exploitability = 8.22 * _AV[metrics["AV"]] * _AC[metrics["AC"]] * pr * _UI[metrics["UI"]]
+    except KeyError:
+        return None
+    if impact <= 0:
+        return 0.0
+    return _roundup(min((impact + exploitability) * (1 if scope == "U" else 1.08), 10))
+
+
+def band(score):
+    return ("none" if score == 0 else "low" if score < 4 else "medium" if score < 7
+            else "high" if score < 9 else "critical")
+
+
+def severity(record):
+    """(label, CVSS score or None, vector or None) for one advisory record."""
+    items = [i for i in record.get("severity") or [] if isinstance(i, dict)]
+    best = None
+    for item in items:
+        score = cvss3(item.get("score")) if item.get("type") == "CVSS_V3" else None
+        if score is not None and (best is None or score > best[0]):
+            best = (score, item["score"])
+    if best:
+        return band(best[0]), best[0], best[1]
+    labels = [record.get("database_severity"), *(i.get("score") for i in items if i.get("type") == "Ubuntu")]
+    for value in labels:
+        if isinstance(value, str) and value.lower() in _LABELS:
+            return _LABELS[value.lower()], None, None
+    v4 = next((i.get("score") for i in items if i.get("type") == "CVSS_V4"), None)
+    return "unknown", None, v4
+
+
+def cves(record):
+    ids = [record.get("id") or "", *(record.get("aliases") or []), *(record.get("upstream") or [])]
+    return {m.upper() for value in ids if isinstance(value, str) for m in CVE.findall(value)}
+
+
+def _ids(record):
+    return {record["id"].upper(), *(a.upper() for a in record.get("aliases") or []),
+            *(u.upper() for u in record.get("upstream") or []), *cves(record)}
+
+
+def group(records):
+    """Merge advisories that describe the same vulnerability (shared IDs, aliases or CVEs).
+
+    Returns (records, ids, related) per vulnerability. A notice that bundles several CVEs, such as
+    a Debian DSA, is not used to merge them: when per-CVE records cover all of its CVEs it is listed
+    as related to each, otherwise it stands alone.
+    """
+    singles = [r for r in records if len(cves(r)) <= 1]
+    bundles = [r for r in records if len(cves(r)) > 1]
+    parent = {}
+
+    def find(x):
+        while parent.setdefault(x, x) != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for record in singles:
+        root = find(record["id"].upper())
+        for value in _ids(record):
+            parent[find(value)] = root
+    groups = {}
+    for record in singles:
+        groups.setdefault(find(record["id"].upper()), []).append(record)
+    result = []
+    for members in groups.values():
+        result.append((members, set().union(*map(_ids, members)), []))
+    covered = set().union(*(ids for _, ids, _ in result)) if result else set()
+    for bundle in bundles:
+        if cves(bundle) <= covered:
+            for _, ids, related in result:
+                if ids & cves(bundle):
+                    related.append(bundle["id"])
+        else:
+            result.append(([bundle], _ids(bundle), []))
+    return sorted(result, key=lambda g: sorted(r["id"] for r in g[0]))
+
+
+# Version ordering. Exact for Debian/Ubuntu (dpkg rules); a careful heuristic elsewhere.
+_PRE = {"dev": 0, "snapshot": 0, "alpha": 1, "beta": 2, "milestone": 3, "pre": 4, "preview": 4, "rc": 5, "cr": 5}
+_PRE_LETTERS = {"a": 1, "b": 2, "m": 3, "c": 5}
+_FINAL = {"final", "ga", "release", "stable"}
+_END = (1, 0)
+
+
+def _tokens(value, scheme):
+    value = value.strip().lower()
+    value = re.sub(r"^v(?=\d)", "", value)
+    if scheme not in {"pypi", "maven", "alpine"}:
+        value = value.split("+", 1)[0]  # semantic-version build metadata does not order
+    tokens = []
+    for token in re.findall(r"\d+|[a-z]+", value):
+        if token.isdigit():
+            tokens.append((3, int(token)))
+        elif token in _FINAL:
+            continue
+        elif token in _PRE:
+            tokens.append((0, _PRE[token]))
+        elif scheme in {"pypi", "maven"} and token in _PRE_LETTERS:
+            tokens.append((0, _PRE_LETTERS[token]))
+        else:
+            tokens.append((2, token))  # post-release words and letter suffixes such as 1.1.1w
+    release = 0
+    while release < len(tokens) and tokens[release][0] == 3:
+        release += 1
+    head = tokens[:release]
+    while head and head[-1] == (3, 0):
+        head.pop()  # 1.0, 1.0.0 and 1.0.0-rc1's release part compare alike
+    return head + tokens[release:]
+
+
+def _order(char):
+    if char.isdigit():
+        return 0
+    if char.isalpha():
+        return ord(char)
+    if char == "~":
+        return -1
+    return ord(char) + 256 if char else 0
+
+
+def _verrevcmp(a, b):
+    i = j = 0
+    while i < len(a) or j < len(b):
+        first = 0
+        while (i < len(a) and not a[i].isdigit()) or (j < len(b) and not b[j].isdigit()):
+            ac = _order(a[i]) if i < len(a) else 0
+            bc = _order(b[j]) if j < len(b) else 0
+            if ac != bc:
+                return ac - bc
+            i, j = i + 1, j + 1
+        while i < len(a) and a[i] == "0":
+            i += 1
+        while j < len(b) and b[j] == "0":
+            j += 1
+        while i < len(a) and a[i].isdigit() and j < len(b) and b[j].isdigit():
+            first = first or ord(a[i]) - ord(b[j])
+            i, j = i + 1, j + 1
+        if i < len(a) and a[i].isdigit():
+            return 1
+        if j < len(b) and b[j].isdigit():
+            return -1
+        if first:
+            return first
+    return 0
+
+
+def _dpkg(a, b):
+    def split(value):
+        epoch = 0
+        if ":" in value and value.split(":", 1)[0].isdigit():
+            head, value = value.split(":", 1)
+            epoch = int(head)
+        upstream, _, revision = value.rpartition("-") if "-" in value else (value, "", "0")
+        return epoch, upstream, revision
+
+    (ea, ua, ra), (eb, ub, rb) = split(a), split(b)
+    if ea != eb:
+        return -1 if ea < eb else 1
+    return _verrevcmp(ua, ub) or _verrevcmp(ra, rb)
+
+
+def compare(a, b, scheme=""):
+    if scheme == "debian":
+        result = _dpkg(a, b)
+        return (result > 0) - (result < 0)
+    ta, tb = _tokens(a, scheme), _tokens(b, scheme)
+    for index in range(max(len(ta), len(tb))):
+        x = ta[index] if index < len(ta) else _END
+        y = tb[index] if index < len(tb) else _END
+        if x != y:
+            return -1 if x < y else 1
+    return 0
+
+
+def highest(values, scheme):
+    values = [v for v in values if v]
+    return max(values, key=cmp_to_key(lambda a, b: compare(a, b, scheme))) if values else None
+
+
+def fixed_version(affected, installed, scheme):
+    """First fixed version of the affected range that contains the installed version, or None."""
+    later = []
+    for entry in affected:
+        for span in entry.get("ranges") or []:
+            if span.get("type") not in ("ECOSYSTEM", "SEMVER"):
+                continue
+            start, active = None, False
+            for event in span.get("events") or []:
+                if "introduced" in event:
+                    start, active = event["introduced"], True
+                elif active and ("fixed" in event or "last_affected" in event):
+                    after_start = start in (None, "0") or compare(installed, start, scheme) >= 0
+                    if "fixed" in event:
+                        if after_start and compare(installed, event["fixed"], scheme) < 0:
+                            return event["fixed"]
+                        later.append(event["fixed"])
+                    elif after_start and compare(installed, event["last_affected"], scheme) <= 0:
+                        return None
+                    active = False
+                elif "limit" in event:
+                    active = False
+            if active and (start in (None, "0") or compare(installed, start, scheme) >= 0):
+                return None  # affected with no published fix
+    later = [v for v in later if compare(v, installed, scheme) > 0]
+    return min(later, key=cmp_to_key(lambda a, b: compare(a, b, scheme))) if later else None
+
+
+def percent(value):
+    return ">99%" if value >= 0.995 else f"{value:.0%}"
+
+
+def rank(sev, public, epss=None, kev=False, cvss=None, distro_unimportant=False):
+    """(priority, reason). KEV decides first; then the distribution's own triage; then severity and
+    exposure, raised by EPSS."""
+    where = "internet-facing" if public else "not internet-facing"
+    if kev:
+        return ("urgent", "known exploited (CISA KEV) on an internet-facing service") if public else \
+               ("high", "known exploited (CISA KEV), not internet-facing")
+    if distro_unimportant:
+        return "low", f"{sev} severity upstream, but Debian rates it unimportant for its packages"
+    serious = sev in ("critical", "high")
+    if public:
+        level = "high" if serious else "low" if sev in ("low", "none") else "review"
+    else:
+        level = "review" if serious else "low"
+    detail = f"{sev} severity" + (f" (CVSS {cvss:g})" if cvss is not None else "")
+    reason = f"{detail}, {where}"
+    if epss is not None and epss >= EPSS_RAISE:
+        reason += f"; EPSS {percent(epss)} chance of exploitation within 30 days"
+        if level in ("review", "low"):
+            level = LEVELS[LEVELS.index(level) - 1]
+    return level, reason

@@ -1,25 +1,38 @@
-"""Local, evidence-based vulnerability triage for deployed services."""
-from collections import deque
-import endpoint
-import dns_inventory
+"""Evidence-based exposure triage for deployed services."""
+from collections import Counter, deque
 import argparse
 import concurrent.futures
+import contextlib
 import datetime as dt
 import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import sys
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+import acceptance
+import dns_inventory
+import endpoint
+import exposure
+import notify
+import packages
+import sbomgen
+import scoring
+
 OSV = "https://api.osv.dev/v1/query"
 KEV = "https://raw.githubusercontent.com/cisagov/kev-data/develop/known_exploited_vulnerabilities.json"
-SUPPORTED = {"npm", "pypi", "maven", "golang", "nuget", "gem", "cargo", "composer"}
-LEVELS = ["urgent", "high", "review"]
+EPSS = "https://api.first.org/data/v1/epss?cve={}"
+SOURCE = "OSV, CISA KEV and FIRST EPSS"
+LEVELS = scoring.LEVELS
+REPORT = "exposure-report/2"
+REPORT_FORMATS = {"exposure-report/1", REPORT}
+EVIDENCE_FORMATS = {"exposure-evidence/1", "exposure-evidence/2"}
+EPSS_BATCH = 50
+SYNC_FAILED = "Advisory sync incomplete"
 
 
 def now():
@@ -86,69 +99,100 @@ def dependency_paths(bom, components):
     return paths
 
 
-def inventory(path):
+def read_bom(raw):
+    bom = json.loads(raw)
+    if bom.get("bomFormat") != "CycloneDX":
+        raise ValueError("SBOM must be a CycloneDX JSON inventory")
+    meta = bom.get("metadata", {})
+    root = meta.get("component") or {}
+    pending = [(c, False) for c in bom.get("components", [])] + ([(root, True)] if root else [])
+    keys, refs, bom_refs, purl_keys, unassessed = set(), {}, {}, {}, {}
+    while pending:
+        component, is_root = pending.pop()
+        pending.extend((c, False) for c in component.get("components", []))
+        purl = component.get("purl") or ""
+        if component.get("bom-ref"):
+            refs[component["bom-ref"]] = purl or component.get("name") or component["bom-ref"]
+        key, reason = packages.key_for(component)
+        if key:
+            keys.add(key)
+            purl_keys[purl] = key
+            if component.get("bom-ref"):
+                bom_refs.setdefault(key, []).append(component["bom-ref"])
+        elif reason and not is_root:  # the SBOM's own subject is not a dependency
+            unassessed.setdefault(reason, []).append(component.get("name") or purl or "(unnamed)")
+    by_purl = dependency_paths(bom, refs)
+    paths = {}
+    for purl, key in purl_keys.items():
+        path = by_purl.get(purl)
+        if path and (key not in paths or len(path) < len(paths[key])):
+            paths[key] = path
+    gaps = []
+    for reason, names in sorted(unassessed.items(), key=lambda item: (-len(set(item[1])), item[0])):
+        unique = sorted(set(names))
+        gaps.append(f"{len(unique)} component(s) not assessed, {reason} (e.g. {', '.join(unique[:3])})")
+    if not keys:
+        gaps.append("no supported versioned packages")
+    stale = age_warning(meta.get("timestamp"), 30, "SBOM")
+    if stale:
+        gaps.append(stale)
+    return dict(packages=sorted(keys), dependency_paths=paths, bom_refs={k: sorted(v) for k, v in bom_refs.items()},
+                sbom_sha256=hashlib.sha256(raw).hexdigest(), sbom_serial=bom.get("serialNumber"),
+                sbom_version=bom.get("version"), sbom_state="stale" if stale else "ok", gaps=gaps,
+                unassessed={reason: sorted(set(names)) for reason, names in unassessed.items()}, lookup_gaps=[])
+
+
+def endpoint_only(owner, exposure_label, url):
+    return dict(owner=owner, exposure=exposure_label, url=url, packages=[], dependency_paths={}, bom_refs={},
+                sbom_sha256=None, sbom_state="missing", gaps=["SBOM not provided"], unassessed={}, lookup_gaps=[])
+
+
+def inventory(path, sbom_errors=None):
+    data = read(path)
+    services = data.get("services")
+    if not isinstance(services, list):
+        raise ValueError("inventory needs a services list")
     assets = {}
-    for service in read(path)["services"]:
-        name, owner, exposure = (service[k] for k in ("name", "owner", "exposure"))
+    for service in services:
+        name, owner, exposure_label = (service[k] for k in ("name", "owner", "exposure"))
         if not name.strip() or not owner.strip() or name in assets:
             raise ValueError("each service needs a unique name and an owner")
-        if exposure not in {"public", "private", "unknown"}:
+        if exposure_label not in {"public", "private", "unknown"}:
             raise ValueError(f"{name} has invalid exposure")
         url = endpoint.endpoint_url(service["url"]) if "url" in service else None
-        if "sbom" not in service:
+        location = sbomgen.location(path, service)
+        if location is None:
             if not url:
-                raise ValueError(f"{name} needs an endpoint URL or an SBOM")
-            assets[name] = dict(owner=owner, exposure=exposure, url=url, packages=[],
-                                dependency_paths={}, sbom_sha256=None, gaps=["SBOM not provided"])
+                raise ValueError(f"{name} needs an endpoint URL, an SBOM or a source")
+            assets[name] = endpoint_only(owner, exposure_label, url)
             continue
-        path_to_bom = Path(path).parent / service["sbom"]
-        raw = path_to_bom.read_bytes()
-        bom = json.loads(raw)
-        if bom["bomFormat"] != "CycloneDX":
-            raise ValueError(f"{path_to_bom} must be a CycloneDX JSON inventory")
-        meta = bom.get("metadata", {})
-        pending = list(bom.get("components", []))
-        if meta.get("component"):
-            pending.append(meta["component"])
-        warnings = []
-        packages = set()
-        refs = {}
-        while pending:
-            component = pending.pop()
-            pending.extend(component.get("components", []))
-            purl = component.get("purl", "")
-            if component.get("bom-ref"):
-                refs[component["bom-ref"]] = purl
-            match = re.fullmatch(r"pkg:([a-z0-9.+-]+)/([^?#]+)", purl)
-            if (match and match[1] in SUPPORTED and
-                    re.fullmatch(r".+@[^/@\s]+", match[2])):
-                packages.add(purl)
-            else:
-                warnings.append(f"unassessed component: {component.get('name', purl) or '(unnamed)'}")
-        if not packages:
-            warnings.append("no supported versioned packages")
-        stale = age_warning(meta.get("timestamp"), 30, "SBOM")
-        if stale:
-            warnings.append(stale)
-        assets[name] = dict(owner=owner, exposure=exposure, packages=sorted(packages),
-                            dependency_paths=dependency_paths(bom, refs),
-                            sbom_sha256=hashlib.sha256(raw).hexdigest(), gaps=sorted(set(warnings)))
+        if not location.exists() and (service.get("source") or service.get("image")):
+            error = (sbom_errors or {}).get(name)
+            raise ValueError(f"{name}: SBOM generation failed: {error}" if error else
+                             f"{name} has no SBOM yet; run: ledger.py sbom {path}")
+        asset = read_bom(location.read_bytes())
+        asset.update(owner=owner, exposure=exposure_label)
+        if (sbom_errors or {}).get(name):
+            asset["gaps"].append(f"SBOM refresh failed, using the previous SBOM: {sbom_errors[name]}")
+            asset["sbom_state"] = "refresh failed"
         if url:
-            assets[name]["url"] = url
+            asset["url"] = url
+        assets[name] = asset
     if not assets:
         raise ValueError("inventory is empty")
     return assets
 
 
-def fetch(url, payload=None):
+def fetch(url, payload=None, headers=None):
     body = None if payload is None else json.dumps(payload).encode()
     request = Request(url, data=body, headers={"Content-Type": "application/json",
-                                               "User-Agent": "ExposureLedger/1"})
+                                               "User-Agent": "ExposureLedger/2", **(headers or {})})
     for attempt in range(3):
         try:
             with urlopen(request, timeout=35) as response:
                 return json.load(response)
         except HTTPError as err:
+            err.close()
             if err.code not in {429, 500, 502, 503, 504} or attempt == 2:
                 raise
         except (TimeoutError, URLError):
@@ -157,15 +201,38 @@ def fetch(url, payload=None):
         time.sleep(2 ** attempt)
 
 
-def lookup(purl):
-    query = {"package": {"purl": purl}}
+def trim(vuln, key):
+    """Keep what ranking, fixing and reporting need from one OSV record."""
+    record = {k: vuln.get(k) for k in ("id", "summary", "aliases")}
+    if not record["summary"] and isinstance(vuln.get("details"), str) and vuln["details"].strip():
+        first = vuln["details"].strip().splitlines()[0].removeprefix("Issue summary:").strip()
+        record["summary"] = first if len(first) <= 140 else first[:137].rsplit(" ", 1)[0] + "…"
+    affected = packages.matching_affected(vuln.get("affected") or [], key)
+    urgency = next(((a.get("ecosystem_specific") or {}).get("urgency") for a in affected
+                    if isinstance((a.get("ecosystem_specific") or {}).get("urgency"), str)), None)
+    if urgency:
+        record["distro_urgency"] = urgency
+    severity = vuln.get("severity") or next((a["severity"] for a in affected if a.get("severity")), None)
+    if severity:
+        record["severity"] = severity
+    if vuln.get("upstream"):
+        record["upstream"] = vuln["upstream"]
+    label = (vuln.get("database_specific") or {}).get("severity")
+    if isinstance(label, str):
+        record["database_severity"] = label
+    record["fixed"] = scoring.fixed_version(affected, packages.version(key), packages.version_scheme(key))
+    return record
+
+
+def lookup(key):
+    query = packages.osv_query(key)
     rows = {}
     tokens = set()
     while True:
         page = fetch(OSV, query)
         for vuln in page.get("vulns", []):
             if not vuln.get("withdrawn"):
-                rows[vuln["id"]] = {k: vuln.get(k) for k in ("id", "summary", "aliases")}
+                rows[vuln["id"]] = trim(vuln, key)
         token = page.get("next_page_token")
         if not token:
             return list(rows.values())
@@ -175,129 +242,479 @@ def lookup(purl):
         query["page_token"] = token
 
 
+def epss_scores(cve_ids):
+    scores = {}
+    for start in range(0, len(cve_ids), EPSS_BATCH):
+        page = fetch(EPSS.format(",".join(cve_ids[start:start + EPSS_BATCH])))
+        for row in page.get("data", []):
+            scores[row["cve"].upper()] = dict(score=float(row["epss"]), percentile=float(row["percentile"]),
+                                              date=row.get("date"))
+    return scores
+
+
 def refresh(assets):
     catalog = fetch(KEV)
-    kev = {v["cveID"]: v["requiredAction"] for v in catalog["vulnerabilities"]}
-    packages = sorted({p for a in assets.values() for p in a["packages"]})
+    kev = {v["cveID"].upper(): dict(action=v.get("requiredAction"), ransomware=v.get("knownRansomwareCampaignUse"),
+                                    added=v.get("dateAdded")) for v in catalog["vulnerabilities"]}
+    keys = sorted({p for a in assets.values() for p in a["packages"]})
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        matches = dict(zip(packages, pool.map(lookup, packages)))
-    return dict(format="exposure-evidence/1", source="OSV and CISA KEV", fetched=now().isoformat(),
-                kev_published=catalog["dateReleased"], kev=kev, packages=matches)
+        matches = dict(zip(keys, pool.map(lookup, keys)))
+    cve_ids = sorted({c for records in matches.values() for r in records for c in scoring.cves(r)})
+    gaps, scores = [], {}
+    try:
+        scores = epss_scores(cve_ids)
+    except (OSError, ValueError, KeyError, TypeError) as err:
+        gaps.append(f"EPSS scores unavailable, ranking used severity only: {err}")
+    dates = sorted({s["date"] for s in scores.values() if s.get("date")})
+    return dict(format="exposure-evidence/2", source=SOURCE, fetched=now().isoformat(),
+                kev_published=catalog["dateReleased"], kev=kev, epss=scores, epss_date=dates[-1] if dates else None,
+                gaps=gaps, packages=matches)
 
 
-def analyze(assets, evidence):
-    if evidence["format"] != "exposure-evidence/1":
+def make_finding(service, asset, key, records, ids, related, kev, epss, public):
+    display = {}
+    for record in records:
+        for value in [record["id"], *(record.get("aliases") or []), *(record.get("upstream") or [])]:
+            display.setdefault(value.upper(), value)
+    for value in ids:
+        display.setdefault(value, value)
+    osv_ids = sorted(r["id"] for r in records)
+    cve_ids = sorted(i for i in ids if scoring.CVE.fullmatch(i))
+    ghsa = [i for i in osv_ids if i.upper().startswith("GHSA-")]
+    primary = cve_ids[0] if cve_ids else (ghsa or osv_ids)[0]
+    sev, cvss, vector = max((scoring.severity(r) for r in records),
+                            key=lambda s: (scoring.SEVERITY_RANK[s[0]], s[1] or 0))
+    exploited = sorted(i for i in ids if i in kev)
+    known = [epss[c] for c in cve_ids if c in epss]
+    likely = max(known, key=lambda e: e["score"]) if known else None
+    fixed = scoring.highest([r.get("fixed") for r in records], packages.version_scheme(key))
+    unimportant = any(r.get("distro_urgency") == "unimportant" for r in records)
+    priority, reason = scoring.rank(sev, public, likely and likely["score"], bool(exploited), cvss, unimportant)
+    return dict(service=service, package=key, advisory=display.get(primary, primary),
+                ids=sorted(display[i] for i in ids), osv_ids=osv_ids, related=sorted(related),
+                summary=next((r.get("summary") for r in records if r.get("summary")), primary),
+                severity=sev, cvss=cvss, cvss_vector=vector, epss=likely, kev=exploited,
+                actions=sorted({kev[i]["action"] for i in exploited if kev[i].get("action")}),
+                ransomware=any(kev[i].get("ransomware") == "Known" for i in exploited),
+                fixed=fixed, priority=priority, reason=reason,
+                dependency_path=asset["dependency_paths"].get(key))
+
+
+def analyze(assets, evidence, effective=None):
+    if evidence["format"] not in EVIDENCE_FORMATS:
         raise ValueError("unsupported evidence file")
     warnings = [msg for key, days in (("fetched", 7), ("kev_published", 30))
                 if (msg := age_warning(evidence[key], days, key))]
+    warnings += evidence.get("gaps", [])
+    kev = {k.upper(): v if isinstance(v, dict) else dict(action=v) for k, v in evidence["kev"].items()}
+    epss = {k.upper(): v for k, v in (evidence.get("epss") or {}).items()}
     findings = []
     for name, asset in assets.items():
-        for purl in asset["packages"]:
-            if purl not in evidence["packages"]:
-                asset["gaps"].append(f"missing advisory lookup: {purl}")
+        public = (effective or {}).get(name, asset["exposure"]) == "public"
+        asset["lookup_gaps"] = []
+        for key in asset["packages"]:
+            if key not in evidence["packages"]:
+                asset["gaps"].append(f"missing advisory lookup: {packages.label(key)}")
+                asset["lookup_gaps"].append(key)
                 continue
-            for vuln in evidence["packages"][purl]:
-                ids = {vuln["id"], *(vuln.get("aliases") or [])}
-                exploited = sorted(ids.intersection(evidence["kev"]))
-                public = asset["exposure"] == "public"
-                priority = "urgent" if exploited and public else "high" if exploited or public else "review"
-                findings.append(dict(service=name, package=purl, advisory=vuln["id"],
-                                     summary=vuln.get("summary") or vuln["id"], priority=priority,
-                                     dependency_path=asset["dependency_paths"].get(purl),
-                                     kev=exploited, actions=sorted({evidence["kev"][i] for i in exploited})))
-    findings.sort(key=lambda f: (LEVELS.index(f["priority"]), f["package"], f["advisory"], f["service"]))
-    return dict(format="exposure-report/1", generated=now().isoformat(), source=evidence["source"],
+            for records, ids, related in scoring.group(evidence["packages"][key]):
+                findings.append(make_finding(name, asset, key, records, ids, related, kev, epss, public))
+    findings.sort(key=lambda f: (LEVELS.index(f["priority"]), -scoring.SEVERITY_RANK[f["severity"]],
+                                 -((f["epss"] or {}).get("score") or 0), f["package"], f["advisory"], f["service"]))
+    return dict(format=REPORT, generated=now().isoformat(), source=evidence["source"],
                 fetched=evidence["fetched"], kev_published=evidence["kev_published"],
-                gaps=warnings, services=assets, findings=findings)
+                epss_date=evidence.get("epss_date"), gaps=warnings, services=assets, findings=findings)
+
+
+def fix_plan(findings):
+    """One upgrade per package, ordered by the most serious finding it clears."""
+    by_package = {}
+    for finding in findings:
+        by_package.setdefault(finding["package"], []).append(finding)
+    plan = []
+    for key, items in by_package.items():
+        fixable = [f for f in items if f.get("fixed")]
+        target = scoring.highest([f["fixed"] for f in fixable], packages.version_scheme(key))
+        plan.append(dict(package=key, target=target,
+                         advisories=len({f["advisory"] for f in fixable}),
+                         unfixed=len({f["advisory"] for f in items if not f.get("fixed")}),
+                         priorities=dict(Counter(f["priority"] for f in fixable)),
+                         services=sorted({f["service"] for f in items}),
+                         top=min((f["priority"] for f in items), key=LEVELS.index)))
+    plan.sort(key=lambda p: (p["target"] is None, LEVELS.index(p["top"]), -p["advisories"], p["package"]))
+    return plan
+
+
+def _family(source):
+    source = (source or "").lower()
+    return "endpoint" if source.startswith("endpoint") else "osv" if source.startswith("osv") else source
 
 
 def changes(previous, report):
-    if previous["format"] != report["format"] or previous["source"] != report["source"]:
+    if previous.get("format") not in REPORT_FORMATS or report["format"] not in REPORT_FORMATS:
+        raise ValueError("baseline needs a supported report format")
+    before_family, after_family = _family(previous["source"]), _family(report["source"])
+    if before_family != after_family and "endpoint" not in (before_family, after_family):
         raise ValueError("baseline needs the same report format and evidence source")
-    def index(data):
-        return {(f["service"], f["package"], f["advisory"]): f for f in data["findings"]}
-    before, after = index(previous), index(report)
-    result = []
-    for key in sorted(before.keys() | after.keys()):
-        if key not in before:
-            status = "newly observed"
-        elif key not in after:
-            asset = report["services"].get(key[0])
-            status = ("coverage uncertain" if not asset or asset["gaps"] or report["gaps"]
-                      else "no longer observed")
-        elif before[key]["priority"] != after[key]["priority"]:
-            status = f"priority {before[key]['priority']} -> {after[key]['priority']}"
+
+    def rows(data):
+        return [(state, f, {i.upper() for i in f.get("ids") or [f["advisory"]]})
+                for state, items in (("open", data.get("findings", [])), ("accepted", data.get("accepted", [])))
+                for f in items]
+
+    def row(status, f):
+        return dict(status=status, service=f["service"], package=f["package"], advisory=f["advisory"],
+                    priority=f.get("priority"), summary=f.get("summary"), fixed=f.get("fixed"))
+
+    before, after = rows(previous), rows(report)
+    matched, result = set(), []
+    for state, finding, ids in after:
+        match = next((i for i, (_, old, old_ids) in enumerate(before) if i not in matched
+                      and old["service"] == finding["service"] and old["package"] == finding["package"]
+                      and old_ids & ids), None)
+        if match is None:
+            status = "newly observed" if state == "open" else "accepted"
         else:
+            matched.add(match)
+            old_state, old, _ = before[match]
+            if old_state != state:
+                status = "accepted" if state == "accepted" else "acceptance ended"
+            elif state == "open" and old["priority"] != finding["priority"]:
+                status = f"priority {old['priority']} -> {finding['priority']}"
+            else:
+                continue
+        result.append(row(status, finding))
+    for index, (_, finding, _) in enumerate(before):
+        if index in matched:
             continue
-        result.append(dict(status=status, service=key[0], package=key[1], advisory=key[2]))
-    return result
+        asset = report["services"].get(finding["service"])
+        uncertain = (not asset or bool(report["gaps"]) or finding["package"] in asset.get("lookup_gaps", [])
+                     or asset.get("sbom_state", "uncertain" if asset.get("gaps") else "ok") != "ok")
+        result.append(row("coverage uncertain" if uncertain else "no longer observed", finding))
+    return sorted(result, key=lambda r: (r["service"], r["package"], r["advisory"], r["status"]))
 
 
-def display(report):
+def blocking(report):
+    """Priorities that count for --fail-on: open findings and checks that are not accepted."""
+    found = {f["priority"] for f in report.get("findings", [])}
+    for obs in report.get("endpoints", {}).values():
+        found |= {c["priority"] for c in obs["checks"].values() if not c.get("accepted")}
+    for value in report.get("exposure", {}).values():
+        if not value["check"].get("accepted"):
+            found.add(value["check"]["priority"])
+    return found - {None}
+
+
+def run(inventory_path=None, url=None, evidence=None, sync=False, probe=False, vantage="unspecified",
+        baseline=None, endpoints=True, sbom_errors=None):
+    """Build one report. Returns (report, sync error or None)."""
+    if inventory_path:
+        assets = inventory(inventory_path, sbom_errors)
+        entries = acceptance.load(inventory_path, read(inventory_path))
+    else:
+        url = endpoint.endpoint_url(url)
+        assets = {url: endpoint_only("unspecified", "unknown", url)}
+        entries = []
+    sync_error = None
+    if evidence is None and sync and any(a["packages"] for a in assets.values()):
+        try:
+            evidence = refresh(assets)
+        except (OSError, ValueError, KeyError, TypeError) as err:
+            sync_error = f"{SYNC_FAILED}: {err}"
+    observations, probes, verdicts = {}, {}, {}
+    if endpoints:
+        urls = sorted({a["url"] for a in assets.values() if a.get("url")})
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            observations = dict(zip(urls, pool.map(endpoint.observe, urls)))
+            if probe:
+                probes = dict(zip(urls, pool.map(lambda u: exposure.probe(u, fetch), urls)))
+        for observation in observations.values():
+            observation["vantage"] = vantage
+        if probe or vantage == "external":
+            for name, asset in assets.items():
+                if asset.get("url"):
+                    verdicts[name] = exposure.assess(asset["exposure"], probes.get(asset["url"]),
+                                                     observations[asset["url"]])
+                elif probe:
+                    verdicts[name] = exposure.unverified(asset["exposure"])
+    effective = {name: v["effective"] for name, v in verdicts.items()}
+    if evidence is None:
+        report = dict(format=REPORT, source="Endpoint checks only", generated=now().isoformat(), fetched=None,
+                      kev_published=None, epss_date=None, gaps=[], services=assets, findings=[])
+    else:
+        report = analyze(assets, evidence, effective)
+    if sync_error:
+        report["source"] = SOURCE
+        report["gaps"].append(sync_error)
+        report["notices"] = [dict(key="sync-failed", text=f"{sync_error}. Findings were not refreshed.")]
+        for asset in assets.values():
+            if asset["packages"]:
+                asset["gaps"].append("Advisory lookup unavailable for this run")
+                asset["lookup_gaps"] = list(asset["packages"])
+    if endpoints:
+        report["endpoints"] = {name: observations[a["url"]] for name, a in assets.items() if a.get("url")}
+    if verdicts:
+        report["exposure"] = verdicts
+    acceptance.apply(report, entries)
+    report["fix_plan"] = fix_plan(report["findings"])
+    if baseline is not None:
+        report["changes"] = changes(baseline, report)
+        if endpoints:
+            report["endpoint_changes"] = endpoint.compare(baseline.get("endpoints", {}), report["endpoints"])
+        if verdicts or baseline.get("exposure"):
+            report["exposure_changes"] = exposure.compare(baseline.get("exposure", {}), verdicts)
+    return report, sync_error
+
+
+# Display
+
+def short(element):
+    p = packages.parse(element)
+    if not p:
+        return element
+    name = packages.unquote(p["name"])
+    return f"{name}@{packages.unquote(p['version'])}" if p["version"] and len(p["version"]) < 40 else name
+
+
+def _finding_detail(f):
+    print(f"  {f['priority'].upper():7} {f['service']}  {packages.label(f['package'])}  {f['advisory']}")
+    if f.get("summary") and f["summary"] != f["advisory"]:
+        print(f"          {f['summary']}")
+    if f.get("reason"):
+        print(f"          Why: {f['reason']}")
+    others = [i for i in f.get("ids") or [] if i != f["advisory"]]
+    if others:
+        print(f"          Also: {', '.join(others)}")
+    if f.get("kev"):
+        ransomware = " Used in ransomware campaigns." if f.get("ransomware") else ""
+        print(f"          Known exploited: {', '.join(f['kev'])}.{ransomware} {' '.join(f['actions'])}")
+    if "fixed" in f:
+        print(f"          Fix: upgrade to {f['fixed']}" if f["fixed"] else "          Fix: no fixed version published")
+    if f.get("related"):
+        print(f"          Fixed together in: {', '.join(f['related'])}")
+    if f.get("dependency_path"):
+        print("          Path: " + " -> ".join(map(short, f["dependency_path"])))
+    for key in ("acceptance_expired", "acceptance_void"):
+        if f.get(key):
+            print(f"          Acceptance: {key.removeprefix('acceptance_')} ({f[key]})")
+
+
+def display(report, show_all=False):
     print("Report generated:", report["generated"])
-    print("Evidence:", report["source"], report["fetched"] or "")
+    evidence = [report["source"], report.get("fetched") or ""]
+    if report.get("epss_date"):
+        evidence.append(f"EPSS {report['epss_date']}")
+    print("Evidence:", " ".join(e for e in evidence if e))
     for msg in report["gaps"]:
         print(f"  COVERAGE  {msg}")
     for name, asset in report["services"].items():
         print(f"{name} ({asset['exposure']}, owner {asset['owner']}) | {len(asset['packages'])} package(s)")
         for gap in asset["gaps"]:
             print(f"  COVERAGE  {gap}")
-    print(f"\n{len(report['findings'])} service/package/advisory match(es)")
-    for f in report["findings"]:
-        print(f"  {f['priority'].upper()}  {f['service']}  {f['package']}  {f['advisory']}  {f['summary']}")
-        if f["kev"]:
-            print(f"    Known exploited: {', '.join(f['kev'])}. {' '.join(f['actions'])}")
-        if f["dependency_path"]:
-            print("    Dependency path: " + " -> ".join(f["dependency_path"]))
+    findings = report["findings"]
+    tally = Counter(f["priority"] for f in findings)
+    accepted = report.get("accepted", [])
+    print(f"\n{len(findings)} open finding(s): " + " · ".join(f"{level} {tally.get(level, 0)}" for level in LEVELS)
+          + (f" · accepted {len(accepted)}" if accepted else ""))
+    compact, hidden = [], 0
+    for f in findings:
+        if show_all or f["priority"] in ("urgent", "high"):
+            _finding_detail(f)
+        elif f["priority"] == "review" and len(compact) < 20:
+            compact.append(f)
+        else:
+            hidden += 1
+    for f in compact:
+        fix = f" -> {f['fixed']}" if f.get("fixed") else ""
+        summary = f.get("summary") if f.get("summary") != f["advisory"] else ""
+        print(f"  REVIEW  {f['service']}  {packages.label(f['package'])}{fix}  {f['advisory']}  {summary or ''}")
+    if hidden:
+        print(f"  … {hidden} more lower-priority finding(s); `ledger.py show REPORT --all` lists every one")
     shared = {}
-    for finding in report["findings"]:
+    for finding in findings:
         shared.setdefault(finding["package"], set()).add(finding["service"])
     for package, services in sorted(shared.items()):
         if len(services) > 1:
-            print(f"  Shared dependency: {package} affects {', '.join(sorted(services))}")
+            print(f"  Shared dependency: {packages.label(package)} affects {', '.join(sorted(services))}")
+    plan = [p for p in report.get("fix_plan", []) if p.get("target")]
+    if plan:
+        print("\nFix plan")
+        for number, p in enumerate(plan[:10], 1):
+            levels = ", ".join(f"{level} {p['priorities'][level]}" for level in LEVELS if p["priorities"].get(level))
+            rest = f"; {p['unfixed']} without a fix" if p["unfixed"] else ""
+            print(f"  {number}. {packages.label(p['package'])} -> {p['target']}: clears {p['advisories']} "
+                  f"advisory(ies) ({levels}) in {', '.join(p['services'])}{rest}")
+        if len(plan) > 10:
+            print(f"  … {len(plan) - 10} more upgrade(s) in the saved report")
+    if accepted:
+        print("\nAccepted risks")
+        for f in accepted:
+            entry = f["acceptance"]
+            print(f"  {f['service']}  {packages.label(f['package'])}  {f['advisory']}: {entry['status']} by "
+                  f"{entry['by']} until {entry['expires']} ({entry['reason']})")
     for name, obs in report.get("endpoints", {}).items():
-        print(f"\n{name}  {obs['url']}  observed {obs['observed']}")
+        vantage = f" from {obs['vantage']} vantage" if obs.get("vantage", "unspecified") != "unspecified" else ""
+        print(f"\n{name}  {obs['url']}  observed {obs['observed']}{vantage}")
         for key, value in obs["checks"].items():
-            print(f"  {value['state'].upper()}  {key}  {value['detail']}")
-            if value["action"]:
+            mark = f" (accepted by {value['accepted']['by']} until {value['accepted']['expires']})" \
+                if value.get("accepted") else ""
+            print(f"  {value['state'].upper()}  {key}  {value['detail']}{mark}")
+            if value["action"] and not value.get("accepted"):
                 print(f"    {value['action']}")
+    if report.get("exposure"):
+        print("\nExposure")
+        for name, value in report["exposure"].items():
+            chk = value["check"]
+            level = f" [{chk['priority'].upper()}]" if chk.get("priority") and not chk.get("accepted") else ""
+            print(f"  {name}: labelled {value['declared']}, observed {value['observed']}{level}  {chk['detail']}")
+            for item in value["evidence"]:
+                print(f"    Evidence: {item}")
+            if chk.get("action") and not chk.get("accepted"):
+                print(f"    {chk['action']}")
     for row in report.get("endpoint_changes", []):
         print("  Endpoint change: {service} {check} {before} -> {after}".format(**row))
+    for row in report.get("exposure_changes", []):
+        print("  Exposure change: {service} {before} -> {after}".format(**row))
+    if report.get("notices"):
+        print("\nNotices")
+        for item in report["notices"]:
+            print(f"  {item['text']}")
     if "changes" in report:
         print(f"\n{len(report['changes'])} finding change(s)")
         for row in report["changes"]:
-            print("  {status}: {service} {package} {advisory}".format(**row))
+            print(f"  {row['status']}: {row['service']} {packages.label(row['package'])} {row['advisory']}")
+
+
+# Commands
+
+def gate(report, fail_on):
+    if fail_on and blocking(report).intersection(LEVELS[:LEVELS.index(fail_on) + 1]):
+        return 3
+    return None
+
+
+@contextlib.contextmanager
+def lock(path):
+    path = Path(path)
+    try:
+        handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        if time.time() - path.stat().st_mtime < 7200:
+            raise ValueError(f"another watch run is using {path.parent}") from None
+        path.unlink(missing_ok=True)
+        handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    try:
+        os.write(handle, str(os.getpid()).encode())
+        os.close(handle)
+        yield
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def deliver(text, report, args):
+    if args.telegram:
+        token, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
+        if not token or not chat:
+            raise ValueError("--telegram needs TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in the environment")
+        notify.telegram(text, token, chat)
+    hook = args.webhook or os.environ.get("EXPOSURE_LEDGER_WEBHOOK")
+    if hook:
+        notify.webhook(text, hook, args.webhook_format, notify.summary(report))
+
+
+def watch(args):
+    state = Path(args.state)
+    state.mkdir(parents=True, exist_ok=True)
+    with lock(state / ".lock"):
+        data = read(args.inventory)
+        sbom_errors = sbomgen.generate_all(args.inventory, data, args.tool) if args.refresh_sbom else {}
+        latest, notified = state / "latest.json", state / "notified.json"
+        baseline = read(latest) if latest.exists() else None
+        report, sync_error = run(inventory_path=args.inventory, sync=True, probe=args.check_exposure,
+                                 vantage=args.vantage, baseline=baseline, sbom_errors=sbom_errors)
+        if sync_error and baseline:
+            # Keep the last good findings so the next successful run does not report them all as new.
+            report.update(findings=baseline.get("findings", []), accepted=baseline.get("accepted", []),
+                          fix_plan=baseline.get("fix_plan", []), changes=[], carried_forward=baseline["generated"])
+        sent = set(read(notified)) if notified.exists() else set()
+        text, remember = notify.compose(report, baseline is None, args.alert_on, sent)
+        print(text or "No changes since the last run.")
+        if text:
+            deliver(text, report, args)  # raises before state advances, so a failed alert is retried
+        if not (sync_error and baseline is None):
+            save(latest, report)
+            history = state / "history"
+            history.mkdir(exist_ok=True)
+            save(history / f"{now().strftime('%Y%m%dT%H%M%SZ')}.json", report)
+            for old in sorted(history.glob("*.json"))[:-args.keep]:
+                old.unlink()
+        save(notified, sorted(remember))
+    if sync_error:
+        return 1
+    return gate(report, args.fail_on)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="command", required=True)
-    sync = subs.add_parser("sync", help="send versioned package IDs to OSV and download CISA KEV")
+    sync = subs.add_parser("sync", help="send package IDs to OSV, CVE IDs to FIRST, and download CISA KEV")
     sync.add_argument("inventory", type=Path)
     sync.add_argument("--out", required=True, type=Path)
-    run = subs.add_parser("report", help="analyze local evidence offline")
-    run.add_argument("inventory", type=Path)
-    run.add_argument("--evidence", required=True, type=Path)
-    run.add_argument("--previous", type=Path)
-    run.add_argument("--out", type=Path)
+    run_cmd = subs.add_parser("report", help="analyze local evidence offline")
+    run_cmd.add_argument("inventory", type=Path)
+    run_cmd.add_argument("--evidence", required=True, type=Path)
+    run_cmd.add_argument("--previous", type=Path)
+    run_cmd.add_argument("--out", type=Path)
+    run_cmd.add_argument("--all", action="store_true", help="list every finding in full")
     audit = subs.add_parser("audit", help="check configured endpoints and correlate by service")
     targets = audit.add_mutually_exclusive_group(required=True)
     targets.add_argument("--url", help="hostname or HTTP(S) endpoint")
     targets.add_argument("--inventory", type=Path)
     sources = audit.add_mutually_exclusive_group()
     sources.add_argument("--evidence", type=Path, help="previously downloaded package evidence")
-    sources.add_argument("--sync", action="store_true", help="send package IDs to OSV and fetch CISA KEV")
+    sources.add_argument("--sync", action="store_true", help="fetch advisories, KEV and EPSS in this run")
+    audit.add_argument("--check-exposure", action="store_true",
+                       help="look up public DNS (Cloudflare/Google) and Shodan InternetDB for each endpoint")
+    audit.add_argument("--vantage", choices=["unspecified", "internal", "external"], default="unspecified",
+                       help="where this run is from; an answer from an external vantage proves reachability")
+    audit.add_argument("--refresh-sbom", action="store_true", help="regenerate SBOMs for entries with a source")
+    audit.add_argument("--tool", choices=["auto", "trivy", "syft"], default="auto")
     audit.add_argument("--previous", type=Path)
     audit.add_argument("--out", type=Path)
     audit.add_argument("--fail-on", choices=LEVELS, help="exit 3 for this priority or higher")
+    audit.add_argument("--all", action="store_true", help="list every finding in full")
     show = subs.add_parser("show", help="read a saved report without network access")
     show.add_argument("snapshot", type=Path)
+    show.add_argument("--all", action="store_true", help="list every finding in full")
     discover = subs.add_parser("discover", help="compare DNS record exports with configured hosts offline")
     discover.add_argument("--records", required=True, type=Path)
     discover.add_argument("--zone", required=True)
     discover.add_argument("--inventory", type=Path)
     discover.add_argument("--out", type=Path)
+    sbom = subs.add_parser("sbom", help="generate SBOMs with Trivy or Syft for entries with a source or image")
+    sbom.add_argument("inventory", type=Path)
+    sbom.add_argument("--tool", choices=["auto", "trivy", "syft"], default="auto")
+    vex = subs.add_parser("vex", help="export a saved report as a CycloneDX VEX document")
+    vex.add_argument("snapshot", type=Path)
+    vex.add_argument("--service")
+    vex.add_argument("--out", required=True, type=Path)
+    watch_cmd = subs.add_parser("watch", help="scheduled run: refresh, compare with the last run, alert on changes")
+    watch_cmd.add_argument("inventory", type=Path)
+    watch_cmd.add_argument("--state", required=True, type=Path, help="directory for the last report and history")
+    watch_cmd.add_argument("--check-exposure", action="store_true")
+    watch_cmd.add_argument("--vantage", choices=["unspecified", "internal", "external"], default="unspecified")
+    watch_cmd.add_argument("--refresh-sbom", action=argparse.BooleanOptionalAction, default=True)
+    watch_cmd.add_argument("--tool", choices=["auto", "trivy", "syft"], default="auto")
+    watch_cmd.add_argument("--alert-on", choices=LEVELS, default="high",
+                           help="lowest priority that triggers an alert for new findings (default high)")
+    watch_cmd.add_argument("--telegram", action="store_true",
+                           help="send alerts with TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID from the environment")
+    watch_cmd.add_argument("--webhook", help="POST alerts here (or set EXPOSURE_LEDGER_WEBHOOK)")
+    watch_cmd.add_argument("--webhook-format", choices=["generic", "slack", "discord"], default="generic")
+    watch_cmd.add_argument("--keep", type=int, default=30, help="reports to keep in the history (default 30)")
+    watch_cmd.add_argument("--fail-on", choices=LEVELS)
     args = parser.parse_args()
+
     if args.command == "discover":
         inputs = [p.resolve() for p in (args.records, args.inventory) if p]
         if args.out and args.out.resolve() in inputs:
@@ -312,73 +729,66 @@ def main():
         return
     if args.command == "show":
         report = read(args.snapshot)
-        if report["format"] != "exposure-report/1":
+        if report.get("format") not in REPORT_FORMATS:
             raise ValueError("unsupported report format")
-        display(report)
+        display(report, args.all)
         return
+    if args.command == "vex":
+        report = read(args.snapshot)
+        if report.get("format") != REPORT:
+            raise ValueError("VEX export needs a report from this version; run the report again")
+        if args.out.resolve() == args.snapshot.resolve():
+            raise ValueError("output would overwrite an input file")
+        document = acceptance.vex(report, args.service)
+        save(args.out, document)
+        print(f"Saved {len(document['vulnerabilities'])} vulnerability statement(s) to {args.out}")
+        return
+    if args.command == "sbom":
+        errors = sbomgen.generate_all(args.inventory, read(args.inventory), args.tool)
+        for service in read(args.inventory)["services"]:
+            if service.get("source") or service.get("image"):
+                status = f"failed: {errors[service['name']]}" if service["name"] in errors else \
+                    f"saved {sbomgen.location(args.inventory, service)}"
+                print(f"{service['name']}: {status}")
+        return 1 if errors else None
+    if args.command == "watch":
+        if args.keep < 1:
+            raise ValueError("--keep must be at least 1")
+        return watch(args)
 
-    inputs = [p for p in (args.inventory, getattr(args, "evidence", None),
-                           getattr(args, "previous", None)) if p]
-    if args.inventory:
-        inputs.extend(args.inventory.parent / row["sbom"] for row in read(args.inventory)["services"]
-                      if "sbom" in row)
-        assets = inventory(args.inventory)
-    else:
-        url = endpoint.endpoint_url(args.url)
-        assets = {url: dict(owner="unspecified", exposure="unknown", url=url, packages=[],
-                            dependency_paths={}, sbom_sha256=None, gaps=["SBOM not provided"])}
-    if args.out and args.out.resolve() in {p.resolve() for p in inputs}:
+    inventory_path = getattr(args, "inventory", None)
+    inputs = [p for p in (inventory_path, getattr(args, "evidence", None), getattr(args, "previous", None)) if p]
+    if inventory_path:
+        data = read(inventory_path)
+        inputs.extend(loc for s in data["services"] if (loc := sbomgen.location(inventory_path, s)))
+        if isinstance(data.get("accepted"), str):
+            inputs.append(inventory_path.parent / data["accepted"])
+    if getattr(args, "out", None) and args.out.resolve() in {p.resolve() for p in inputs}:
         raise ValueError("output would overwrite an input file")
+    sbom_errors = {}
+    if getattr(args, "refresh_sbom", False) and inventory_path:
+        sbom_errors = sbomgen.generate_all(inventory_path, read(inventory_path), args.tool)
     if args.command == "sync":
-        save(args.out, refresh(assets))
+        save(args.out, refresh(inventory(inventory_path, sbom_errors)))
         print(f"Saved evidence to {args.out}")
         return
-
     baseline = read(args.previous) if args.previous else None
-    sync_error = None
-    if args.evidence:
-        evidence = read(args.evidence)
-    elif args.sync:
-        try:
-            evidence = refresh(assets)
-        except (OSError, ValueError, KeyError, TypeError) as err:
-            sync_error = f"Advisory sync incomplete: {err}"
-            evidence = None
-    elif any(a["packages"] for a in assets.values()):
-        parser.error("choose --evidence FILE or --sync for advisory lookups")
+    evidence = read(args.evidence) if args.evidence else None
+    if args.command == "report":
+        report, sync_error = run(inventory_path=inventory_path, evidence=evidence, baseline=baseline, endpoints=False)
     else:
-        evidence = None
-    if evidence is None:
-        report = dict(format="exposure-report/1", source="Endpoint checks only",
-                      generated=now().isoformat(), fetched=None, kev_published=None,
-                      gaps=[], services=assets, findings=[])
-    else:
-        report = analyze(assets, evidence)
-    if sync_error:
-        report["source"] = "OSV and CISA KEV"
-        report["gaps"].append(sync_error)
-        for asset in assets.values():
-            if asset["packages"]:
-                asset["gaps"].append("Advisory lookup unavailable for this run")
-    if args.command == "audit":
-        urls = sorted({a["url"] for a in assets.values() if "url" in a})
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            observations = dict(zip(urls, pool.map(endpoint.observe, urls)))
-        report["endpoints"] = {name: observations[a["url"]] for name, a in assets.items() if "url" in a}
-    if baseline is not None:
-        report["changes"] = changes(baseline, report)
-        if args.command == "audit":
-            report["endpoint_changes"] = endpoint.compare(baseline.get("endpoints", {}), report["endpoints"])
+        if (evidence is None and not args.sync and inventory_path
+                and any(a["packages"] for a in inventory(inventory_path, sbom_errors).values())):
+            parser.error("choose --evidence FILE or --sync for advisory lookups")
+        report, sync_error = run(inventory_path=inventory_path, url=args.url, evidence=evidence, sync=args.sync,
+                                 probe=args.check_exposure, vantage=args.vantage, baseline=baseline,
+                                 sbom_errors=sbom_errors)
     if args.out:
         save(args.out, report)
-    display(report)
+    display(report, args.all)
     if sync_error:
         return 1
-    if getattr(args, "fail_on", None):
-        priorities = {f["priority"] for f in report["findings"]}
-        priorities.update(c["priority"] for obs in report["endpoints"].values() for c in obs["checks"].values())
-        if priorities.intersection(LEVELS[:LEVELS.index(args.fail_on) + 1]):
-            return 3
+    return gate(report, getattr(args, "fail_on", None))
 
 
 if __name__ == "__main__":
