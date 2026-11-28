@@ -5,6 +5,7 @@ import ipaddress
 import re
 import socket
 import ssl
+import time
 from urllib.parse import urlsplit, urlunsplit
 
 
@@ -35,7 +36,43 @@ def check(state, detail, priority=None, action=None):
     return dict(state=state, detail=detail, priority=priority, action=action)
 
 
-def observe(url, timeout=8):
+PAGE_SCOPE = "SQL injection, cross-site scripting (XSS), and access to another user's data remain untested."
+ERROR_SAMPLE_BYTES = 32768
+DB_DIAGNOSTIC = re.compile(rb"\b(?:SQLSTATE\[[0-9A-Z]{5}\]|sqlite3\.(?:OperationalError|IntegrityError)|"
+                           rb"org\.postgresql\.util\.PSQLException|Microsoft\.Data\.SqlClient\.SqlException)(?!\w)", re.I)
+
+
+def review_response(response, checks, timeout):
+    kind = response.headers.get_content_type()
+    if kind in {"text/html", "application/xhtml+xml"} and response.status not in (204, 205) and not 300 <= response.status < 400:
+        policies = response.headers.get_all("Content-Security-Policy", [])
+        if any(p.strip() for p in policies):
+            checks["csp_header"] = check("pass", "HTML response included a Content-Security-Policy header. Policy strength was not evaluated.")
+        else:
+            checks["csp_header"] = check("review", "HTML response omitted the enforcing Content-Security-Policy header.",
+                                         "review", "Review the page's script policy and configure the response header where appropriate.")
+    if response.status < 500:
+        return "Reviewed response headers. Database diagnostic sampling applies to server-error responses."
+    if (kind not in {"text/html", "text/plain", "application/xhtml+xml", "application/json"} and not kind.endswith("+json")
+            or response.getheader("Content-Encoding", "identity").lower().strip() != "identity"):
+        return "Skipped database diagnostic sampling for this response encoding or media type."
+    sample = bytearray()
+    deadline = time.monotonic() + timeout
+    try:
+        while len(sample) < ERROR_SAMPLE_BYTES and time.monotonic() < deadline:
+            chunk = response.read1(ERROR_SAMPLE_BYTES - len(sample))
+            if not chunk:
+                break
+            sample.extend(chunk)
+    except (OSError, http.client.HTTPException):
+        return "The server-error body was interrupted. Database diagnostics could not be assessed."
+    if DB_DIAGNOSTIC.search(sample):
+        checks["database_diagnostic"] = check("review", "Database diagnostic text appeared in the server-error response.",
+                                              "review", "Return a generic error to visitors and keep diagnostic details in server logs.")
+    return f"Inspected {len(sample)} bytes of the server-error response for recognizable database diagnostics."
+
+
+def observe(url, timeout=8, *, inspect_page=False):
     parsed = urlsplit(url)
     secure = parsed.scheme == "https"
     checks = {"https": check("pass", "HTTPS configured") if secure else
@@ -45,7 +82,9 @@ def observe(url, timeout=8):
     if secure:
         for key in ("certificate", "expiry", "hsts"):
             checks[key] = check("unknown", "No verified observation")
-    for method in ("HEAD", "GET"):
+    if inspect_page:
+        observation["page_review"] = "No HTTP response was available for page review."
+    for method in (("GET",) if inspect_page else ("HEAD", "GET")):
         if secure:
             conn = http.client.HTTPSConnection(parsed.hostname, parsed.port, timeout=timeout,
                                                context=ssl.create_default_context())
@@ -89,6 +128,8 @@ def observe(url, timeout=8):
                     checks["hsts"] = (check("pass", "Positive HSTS max-age observed") if enabled else
                                       check("fail", "No positive HSTS max-age observed", "review",
                                             "Review HSTS for browser-facing HTTPS services."))
+                if inspect_page:
+                    observation["page_review"] = review_response(response, checks, timeout)
                 break
         except ssl.SSLCertVerificationError as err:
             action = "Verify the hostname, certificate chain and client trust store."

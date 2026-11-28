@@ -12,7 +12,7 @@ button:hover,.file:hover{filter:brightness(.94)}button:disabled{opacity:.6;curso
 .audit-fields{display:grid;gap:20px}.audit-fields input[type=text]{width:100%}.hint{font-size:14px;color:var(--muted);margin:5px 0 0}.upload{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.upload input{min-width:0;max-width:100%;font:inherit}.upload input::file-selector-button{font:inherit;color:var(--teal);background:white;border:1px solid #7c938c;border-radius:4px;min-height:44px;padding:8px 12px;margin-right:10px;cursor:pointer}.audit-fields .primary{justify-self:start}
 </style></head>
 <body><header><div class="bar"><span class="mark" aria-hidden="true"></span>Exposure Ledger<button class="quit" id="quit" type="button">Quit</button></div></header>
-<main><h1>Check a deployed app</h1><p class="intro">Check a service’s HTTP and TLS settings. Add its software bill of materials (SBOM) to find affected packages and see which upgrades to prioritize.</p>
+<main><h1>Check a deployed app</h1><p class="intro">Check a page’s HTTP response, certificate, and security headers. Ledger also looks for exposed database diagnostics on server-error pages. Add a software bill of materials (SBOM) to check package vulnerabilities.</p>
 <form id="audit" class="audit-fields">
 <div><label for="endpoint">Service URL or hostname</label><input id="endpoint" name="endpoint" type="text" placeholder="example.com or https://example.com/health" required autocapitalize="none" spellcheck="false"></div>
 <div><label for="sbom">Software bill of materials (optional)</label>

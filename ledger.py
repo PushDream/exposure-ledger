@@ -1,6 +1,7 @@
 """Evidence-based exposure triage for deployed services."""
 from collections import Counter, deque
 from copy import deepcopy
+from functools import partial
 import argparse
 import concurrent.futures
 import contextlib
@@ -497,7 +498,7 @@ def surface_run(inventory_path, data, settings, baseline=None):
 
 
 def run(inventory_path=None, url=None, evidence=None, sync=False, probe=False, vantage="unspecified",
-        baseline=None, endpoints=True, sbom_errors=None, surface_config=None, raw_sbom=None):
+        baseline=None, endpoints=True, sbom_errors=None, surface_config=None, raw_sbom=None, inspect_page=False):
     """Build one report. Returns (report, sync error or None)."""
     data = read(inventory_path) if inventory_path else {}
     rules = timeline.policy(data)
@@ -525,7 +526,8 @@ def run(inventory_path=None, url=None, evidence=None, sync=False, probe=False, v
     if endpoints:
         urls = sorted({a["url"] for a in assets.values() if a.get("url")})
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            observations = dict(zip(urls, pool.map(endpoint.observe, urls)))
+            observe = partial(endpoint.observe, inspect_page=True) if inspect_page else endpoint.observe
+            observations = dict(zip(urls, pool.map(observe, urls)))
             if probe:
                 probes = dict(zip(urls, pool.map(lambda u: exposure.probe(u, fetch), urls)))
         for observation in observations.values():
@@ -695,6 +697,8 @@ def display(report, show_all=False):
     for name, obs in report.get("endpoints", {}).items():
         vantage = f" from {obs['vantage']} vantage" if obs.get("vantage", "unspecified") != "unspecified" else ""
         print(f"\n{name}  {obs['url']}  observed {obs['observed']}{vantage}")
+        if "page_review" in obs:
+            print(f"  Page review  {obs['page_review']} {endpoint.PAGE_SCOPE}")
         for key, value in obs["checks"].items():
             mark = f" (accepted by {value['accepted']['by']} until {value['accepted']['expires']})" \
                 if value.get("accepted") else ""
@@ -879,7 +883,7 @@ def start_interface(open_browser=True):
 
 
 def browser_audit(url, raw_sbom=None):
-    return run(url=url, raw_sbom=raw_sbom, sync=raw_sbom is not None)[0]
+    return run(url=url, raw_sbom=raw_sbom, sync=raw_sbom is not None, inspect_page=True)[0]
 
 
 def main():
@@ -923,6 +927,7 @@ def main():
     audit.add_argument("--out", type=Path)
     audit.add_argument("--fail-on", choices=LEVELS, help="exit 3 for this priority or higher")
     audit.add_argument("--all", action="store_true", help="list every finding in full")
+    audit.add_argument("--inspect-page", action="store_true", help="review the configured URL's normal GET response for page security signals")
     show = subs.add_parser("show", help="read a saved report without network access")
     show.add_argument("snapshot", type=Path)
     show.add_argument("--all", action="store_true", help="list every finding in full")
@@ -1099,7 +1104,7 @@ def main():
             if args.surface else None
         report, sync_error = run(inventory_path=inventory_path, url=args.url, evidence=evidence, sync=args.sync,
                                  probe=args.check_exposure, vantage=args.vantage, baseline=baseline,
-                                 sbom_errors=sbom_errors, surface_config=settings)
+                                 sbom_errors=sbom_errors, surface_config=settings, inspect_page=args.inspect_page)
     if args.out:
         save(args.out, report)
     if args.html:

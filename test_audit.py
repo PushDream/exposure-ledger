@@ -1,4 +1,5 @@
 import contextlib
+from html import unescape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
@@ -27,6 +28,28 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        if self.path.startswith("/page/"):
+            status, body = {
+                "/page/error": (500, b"SQLSTATE[42000] private diagnostic details"),
+                "/page/plain": (200, b"Article about SQLSTATE[42000]"),
+                "/page/policy": (200, b"home"),
+                "/page/late": (500, b"x" * 32768 + b" sqlite3.OperationalError"),
+                "/page/encoded": (500, b"SQLSTATE[42000]"),
+                "/page/redirect": (302, b""),
+            }[self.path]
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain" if self.path == "/page/plain" else "text/html")
+            if self.path == "/page/policy":
+                self.send_header("Content-Security-Policy", "default-src 'self'")
+            if self.path == "/page/error":
+                self.send_header("Content-Security-Policy-Report-Only", "default-src 'self'")
+            if self.path == "/page/redirect":
+                self.send_header("Location", "/page/error")
+            if self.path == "/page/encoded":
+                self.send_header("Content-Encoding", "gzip")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         self.send_response(200)
         self.send_header("Strict-Transport-Security", "max-age=31536000")
         self.end_headers()
@@ -55,6 +78,32 @@ def cli(*args, **kwargs):
 
 
 class EndpointTests(unittest.TestCase):
+    def test_passive_page_evidence_and_scope(self):
+        with server() as port:
+            base = f"http://127.0.0.1:{port}/page/"
+            report = ledger.browser_audit(base + "error")
+            obs = report["endpoints"][base + "error"]
+            self.assertEqual(obs["method"], "GET")
+            self.assertEqual(obs["checks"]["database_diagnostic"]["state"], "review")
+            self.assertEqual(obs["checks"]["csp_header"]["state"], "review")
+            self.assertNotIn("private diagnostic details", str(report))
+            self.assertIn(endpoint.PAGE_SCOPE, unescape(ledger.browser_report(report)))
+            for page in ["plain", "policy", "late", "encoded", "redirect"]:
+                result = endpoint.observe(base + page, inspect_page=True)
+                self.assertNotIn("database_diagnostic", result["checks"], page)
+                if page == "policy":
+                    self.assertEqual(result["checks"]["csp_header"]["state"], "pass")
+                elif page in ("plain", "redirect"):
+                    self.assertNotIn("csp_header", result["checks"])
+                elif page == "late":
+                    self.assertIn("32768 bytes", result["page_review"])
+                elif page == "encoded":
+                    self.assertIn("Skipped", result["page_review"])
+            self.assertNotIn("page_review", endpoint.observe(base + "plain"))
+            cli_report = cli("audit", "--url", base + "error", "--inspect-page")
+            self.assertEqual(cli_report.returncode, 0, cli_report.stderr)
+            self.assertIn("database_diagnostic", cli_report.stdout)
+
     def test_normalization(self):
         self.assertEqual(endpoint.endpoint_url("EXAMPLE.test"), "https://example.test/")
         self.assertEqual(endpoint.endpoint_url("http://[::1]:8080"), "http://[::1]:8080/")

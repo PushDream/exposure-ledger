@@ -7,6 +7,7 @@ from pathlib import Path
 from string import Template
 
 import notify
+import endpoint
 import packages
 from scoring import LEVELS
 
@@ -84,6 +85,11 @@ def render(report, technical):
     if gaps:
         items = "".join(f"<li>{h(g)}</li>" for g in dict.fromkeys(gaps))
         coverage = f'<section class="warn"><h2>Evidence is incomplete</h2><ul>{items}</ul></section>'
+    reviews = [f"<li>{h(name)} — {h(obs['page_review'])}</li>"
+               for name, obs in report.get("endpoints", {}).items() if "page_review" in obs]
+    if reviews:
+        coverage += ('<section><h2>Website checks</h2><ul>' + "".join(reviews)
+                     + '</ul><p>' + h(endpoint.PAGE_SCOPE) + '</p></section>')
     actions = []
     for plan in report.get("fix_plan", []):
         package = packages.label(plan["package"])

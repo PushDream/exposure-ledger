@@ -16,7 +16,9 @@ python3 ledger.py start
 
 Under **Check a deployed app**, enter the service URL and select the deployed build’s CycloneDX JSON software bill of materials (up to 16 MiB). Choose **Run dependency and endpoint checks** to see affected packages, their priorities, and a fix plan when advisory evidence identifies an action. The lookup sends package identifiers and versions to OSV, fetches the KEV catalog, and queries FIRST for scores on matched CVEs. The supplied SBOM describes the build you selected. The browser workflow does not independently verify which build is running.
 
-For HTTP and TLS checks alone, leave the file empty and choose **Run check**. **Try the demo** opens a fictional report offline. **Choose JSON file** opens an existing Ledger report locally. From any report, you can return to the start screen or save a copy as HTML or JSON.
+Leave the file empty and choose **Run check** for a website check. Ledger requests the exact URL once using GET and reviews HTTP, TLS, and the presence of a Content-Security-Policy response header on HTML pages. For uncompressed text, HTML, or JSON server errors, it inspects up to the first 32 KiB for recognizable database diagnostics. Reports store the observation and omit the response body. The **Website checks** section explains what Ledger inspected. SQL injection, cross-site scripting, and cross-account access remain untested by this workflow. Use `audit --url URL --inspect-page` for the same page checks from the CLI.
+
+**Try the demo** opens a fictional report offline. **Choose JSON file** opens an existing Ledger report locally. From any report, you can return to the start screen or save a copy as HTML or JSON.
 
 For a certificate test, enter `https://expired.badssl.com`. If the TLS verifier reaches the expired certificate, the report shows **certificate has expired**. If the connection resets before verification finishes, the report shows **Inconclusive**. Retry and compare with `https://badssl.com`. A URL-only check does not assess software dependencies. [BadSSL test endpoints](https://badssl.com/)
 
@@ -265,7 +267,7 @@ Coverage messages identify missing lookups and stale timestamps. The freshness w
 | `sync`, `--sync` | GitHub | A download of CISA's KEV catalog; nothing about you |
 | `--check-exposure` | Cloudflare or Google DNS | Endpoint hostnames |
 | `--check-exposure` | Shodan InternetDB | Public IP addresses of your endpoints |
-| `audit`, `watch` | Your endpoints | One HEAD (or GET) request each |
+| `audit`, `watch` | Your endpoints | HEAD with a GET fallback for 405 or 501. Browser audits and `audit --inspect-page` use one GET per URL. |
 | `watch` | Telegram or your webhook | Alert text |
 | `sbom` with `image` | The image's registry | Image pulls |
 | `surface`, `--surface` | crt.sh and Cert Spotter | Your zone names |
