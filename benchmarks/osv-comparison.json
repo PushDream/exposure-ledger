@@ -1,0 +1,88 @@
+{
+  "scanner": "osv-scanner version: 2.7.1\nosv-scalibr version: 0.5.3\ncommit: 02f96a40691c2d155fdda799af436e111231e365\nbuilt at: 2026-11-09T03:39:40Z",
+  "generated": "2026-11-28T01:10:17.817900+00:00",
+  "results": [
+    {
+      "package": "pkg:npm/lodash@4.17.20",
+      "common": [
+        "GHSA-29mw-wpgm-hmr9",
+        "GHSA-35jh-r3h4-6jhm",
+        "GHSA-r5fr-rjxr-66jc",
+        "GHSA-xxjr-mmjv-4gpg"
+      ],
+      "ledger_only": [],
+      "scanner_only": []
+    },
+    {
+      "package": "pkg:pypi/requests@2.31.0",
+      "common": [
+        "GHSA-9hjg-9r4m-mvj7",
+        "GHSA-9wx4-h78v-vm56",
+        "GHSA-gc5v-m9x4-r6x2",
+        "PYSEC-2026-1872",
+        "PYSEC-2026-1873",
+        "PYSEC-2026-2275"
+      ],
+      "ledger_only": [],
+      "scanner_only": []
+    },
+    {
+      "package": "pkg:maven/org.apache.commons/commons-text@1.9",
+      "common": [
+        "GHSA-599f-7c49-w659"
+      ],
+      "ledger_only": [],
+      "scanner_only": []
+    },
+    {
+      "package": "pkg:cargo/tokio@1.18.0",
+      "common": [
+        "GHSA-4q83-7cq4-p6wg",
+        "GHSA-7rrj-xr53-82p7",
+        "GHSA-rr8g-9fpq-6wmg",
+        "RUSTSEC-2023-0001",
+        "RUSTSEC-2023-0005",
+        "RUSTSEC-2025-0023",
+        "RUSTSEC-2026-0386"
+      ],
+      "ledger_only": [],
+      "scanner_only": []
+    },
+    {
+      "package": "pkg:npm/lodash@4.17.21",
+      "common": [
+        "GHSA-r5fr-rjxr-66jc",
+        "GHSA-xxjr-mmjv-4gpg"
+      ],
+      "ledger_only": [],
+      "scanner_only": []
+    },
+    {
+      "package": "pkg:pypi/requests@2.32.3",
+      "common": [
+        "GHSA-9hjg-9r4m-mvj7",
+        "GHSA-gc5v-m9x4-r6x2",
+        "PYSEC-2026-1872",
+        "PYSEC-2026-2275"
+      ],
+      "ledger_only": [],
+      "scanner_only": []
+    },
+    {
+      "package": "pkg:maven/org.apache.commons/commons-text@1.10.0",
+      "common": [],
+      "ledger_only": [],
+      "scanner_only": []
+    },
+    {
+      "package": "pkg:cargo/tokio@1.38.0",
+      "common": [
+        "GHSA-rr8g-9fpq-6wmg",
+        "RUSTSEC-2025-0023",
+        "RUSTSEC-2026-0386"
+      ],
+      "ledger_only": [],
+      "scanner_only": []
+    }
+  ]
+}

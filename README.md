@@ -57,6 +57,8 @@ Every entry needs a `url`, an SBOM or a source. Top-level `accepted` holds accep
 
 | Command | Network | Does |
 | --- | --- | --- |
+| `bind --release-id ID --sbom FILE --out BUILD` | None | Bind a build’s immutable release ID to its SBOM bytes. |
+| `capture --service NAME --environment ENV --container NAME --out RUNTIME` | Configured Docker daemon | Record the image ID of a running container. |
 | `sbom INVENTORY` | Only to pull images you name | Generates SBOMs with Trivy (preferred) or Syft. `--tool` chooses. |
 | `sync INVENTORY --out FILE` | OSV, FIRST, GitHub | Saves advisory, KEV and EPSS evidence. A failed sync leaves the previous evidence file intact. |
 | `report INVENTORY --evidence FILE` | None | Analyzes saved evidence. `--previous` compares with an earlier report. |
@@ -67,6 +69,28 @@ Every entry needs a `url`, an SBOM or a source. Top-level `accepted` holds accep
 | `watch INVENTORY --state DIR` | As audit, plus your alert channel | A scheduled run that alerts only on change. |
 
 `audit` and `watch` take `--vantage internal|external` to record where the run came from. `--refresh-sbom` regenerates SBOMs before an audit; `watch` regenerates them by default (`--no-refresh-sbom` turns that off).
+
+## Verify which release is running
+
+The build pipeline records the immutable release ID and the SHA-256 of its CycloneDX SBOM. The deployment system supplies a separate runtime observation. For Docker, use the platform-specific image **config ID** for both records. A tag or a registry manifest digest identifies something different. Keep both records in a trusted artifact store. Ledger checks their consistency and freshness and relies on those producers for authenticity.
+
+```sh
+# In the build pipeline, using the image ID that produced checkout.cdx.json
+python3 ledger.py bind --release-id "$IMAGE_CONFIG_ID" --sbom local/checkout.cdx.json --out local/build.json
+
+# On the Docker host running this workload
+python3 ledger.py capture --service checkout --environment production --container checkout --out local/runtime.json
+```
+
+In the inventory, add the following fields to the service named `checkout`. Paths are relative to the inventory.
+
+```json
+{"sbom":"checkout.cdx.json","deployment":{"environment":"production","build":"build.json","runtime":"runtime.json"}}
+```
+
+Other deployment systems can export a runtime JSON object with `service`, `environment`, `release_id` and a timezone-qualified `observed_at` timestamp. Use an immutable build identifier on both sides. Keep runtime observations within 24 hours. A Docker capture describes the selected running container at the recorded time. Track replicas separately when their rollouts can diverge.
+
+Use `report --previous` or `watch` to compare releases. A continuing advisory on a different version produces one change with the previous and current versions. Matching advisory aliases, multiple installed versions, and distribution releases are accounted for. Disappearance with complete advisory and matched runtime evidence is reported as **absent from deployed release**. Without deployment tracking the result says **absent from SBOM**. A missing lookup, incomplete SBOM, or mismatched release keeps the decision pending for the next comparison. Previously open findings awaiting verification retain their CI gate priority. A configured deployment verification failure counts as high priority for `--fail-on`. Automatic refresh preserves SBOMs bound to builds.
 
 ## How priorities are decided
 
@@ -152,7 +176,7 @@ To prove external reachability, run the same inventory from outside your network
 
 The dependency path shows one shortest declared route from the SBOM root when the graph supplies one.
 
-Coverage messages identify missing lookups and stale timestamps. The freshness windows are seven days for the evidence fetch and thirty days for the SBOM and the KEV catalog. Comparisons match findings by any shared identifier, so a CVE assigned later to a GitHub advisory is not reported as new. A disappearance is labelled "coverage uncertain" when that package's lookup, the SBOM or the evidence is incomplete; "no longer observed" otherwise.
+Coverage messages identify missing lookups and stale timestamps. The freshness windows are seven days for the evidence fetch and thirty days for the SBOM and the KEV catalog. Comparisons match findings by any shared identifier, so a CVE assigned later to a GitHub advisory is not reported as new. An incomplete comparison retains the last affected package versions in the saved report until a later run can establish the outcome.
 
 ## What leaves your machine
 
@@ -168,3 +192,14 @@ Coverage messages identify missing lookups and stale timestamps. The freshness w
 | `sbom` with `image` | The image's registry | Image pulls |
 
 Provider specifications: [OSV](https://google.github.io/osv.dev/post-v1-query/), [CISA KEV](https://github.com/cisagov/kev-data), [FIRST EPSS](https://www.first.org/epss/api), [CycloneDX](https://cyclonedx.org/docs/1.6/json/), [Shodan InternetDB](https://internetdb.shodan.io/docs).
+
+## Reproduce the benchmarks
+
+```sh
+python3 benchmarks/patch_decisions.py
+python3 benchmarks/compare_osv.py --scanner /path/to/osv-scanner
+```
+
+The first command runs ten offline release sequences with declared expected findings, transitions, fix targets and resolution alerts. They cover an incomplete patch, a reintroduced vulnerability, missing advisory evidence, incomplete inventory, a pending rollout, and a stale runtime observation. The missing-lookup case contains two known affected findings whose status cannot be refreshed. They remain pending.
+
+The second command queries live OSV data with Ledger and OSV-Scanner and compares per-package advisory IDs using the same CycloneDX inputs. The recorded run with OSV-Scanner 2.7.1 agreed on all 27 package-version/advisory matches across eight package versions in npm, PyPI, Maven and Cargo, including one version with zero matches. Both tools consume OSV data. Agreement measures ingestion and matching on this sample. Updated advisories may change the count. [Recorded results](benchmarks/osv-comparison.json)

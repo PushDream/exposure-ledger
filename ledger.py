@@ -16,6 +16,8 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 import acceptance
+import deployment
+import tracking
 import dns_inventory
 import endpoint
 import exposure
@@ -132,6 +134,9 @@ def read_bom(raw):
     for reason, names in sorted(unassessed.items(), key=lambda item: (-len(set(item[1])), item[0])):
         unique = sorted(set(names))
         gaps.append(f"{len(unique)} component(s) not assessed, {reason} (e.g. {', '.join(unique[:3])})")
+    incomplete = any(c.get("aggregate") != "complete" for c in bom.get("compositions", []))
+    if incomplete:
+        gaps.append("SBOM declares incomplete or unknown composition")
     if not keys:
         gaps.append("no supported versioned packages")
     stale = age_warning(meta.get("timestamp"), 30, "SBOM")
@@ -139,7 +144,7 @@ def read_bom(raw):
         gaps.append(stale)
     return dict(packages=sorted(keys), dependency_paths=paths, bom_refs={k: sorted(v) for k, v in bom_refs.items()},
                 sbom_sha256=hashlib.sha256(raw).hexdigest(), sbom_serial=bom.get("serialNumber"),
-                sbom_version=bom.get("version"), sbom_state="stale" if stale else "ok", gaps=gaps,
+                sbom_version=bom.get("version"), sbom_state="stale" if stale else "incomplete" if incomplete or not keys else "ok", gaps=gaps,
                 unassessed={reason: sorted(set(names)) for reason, names in unassessed.items()}, lookup_gaps=[])
 
 
@@ -181,6 +186,11 @@ def inventory(path, sbom_errors=None):
         assets[name] = asset
     if not assets:
         raise ValueError("inventory is empty")
+    for service in services:
+        asset = assets[service["name"]]
+        asset["deployment"] = deployment.verify(Path(path).parent, service, asset["sbom_sha256"], now())
+        if asset["deployment"]["state"] == "unverified":
+            asset["gaps"].append("Deployment unverified: " + asset["deployment"]["reason"])
     return assets
 
 
@@ -372,51 +382,22 @@ def changes(previous, report):
     if before_family != after_family and "endpoint" not in (before_family, after_family):
         raise ValueError("baseline needs the same report format and evidence source")
 
-    def rows(data):
-        return [(state, f, {i.upper() for i in f.get("ids") or [f["advisory"]]})
-                for state, items in (("open", data.get("findings", [])), ("accepted", data.get("accepted", [])))
-                for f in items]
-
-    def row(status, f):
-        return dict(status=status, service=f["service"], package=f["package"], advisory=f["advisory"],
-                    priority=f.get("priority"), summary=f.get("summary"), fixed=f.get("fixed"))
-
-    before, after = rows(previous), rows(report)
-    matched, result = set(), []
-    for state, finding, ids in after:
-        match = next((i for i, (_, old, old_ids) in enumerate(before) if i not in matched
-                      and old["service"] == finding["service"] and old["package"] == finding["package"]
-                      and old_ids & ids), None)
-        if match is None:
-            status = "newly observed" if state == "open" else "accepted"
-        else:
-            matched.add(match)
-            old_state, old, _ = before[match]
-            if old_state != state:
-                status = "accepted" if state == "accepted" else "acceptance ended"
-            elif state == "open" and old["priority"] != finding["priority"]:
-                status = f"priority {old['priority']} -> {finding['priority']}"
-            else:
-                continue
-        result.append(row(status, finding))
-    for index, (_, finding, _) in enumerate(before):
-        if index in matched:
-            continue
-        asset = report["services"].get(finding["service"])
-        uncertain = (not asset or bool(report["gaps"]) or finding["package"] in asset.get("lookup_gaps", [])
-                     or asset.get("sbom_state", "uncertain" if asset.get("gaps") else "ok") != "ok")
-        result.append(row("coverage uncertain" if uncertain else "no longer observed", finding))
-    return sorted(result, key=lambda r: (r["service"], r["package"], r["advisory"], r["status"]))
+    rows, pending = tracking.compare(previous, report)
+    report["pending_findings"] = pending
+    return rows
 
 
 def blocking(report):
     """Priorities that count for --fail-on: open findings and checks that are not accepted."""
     found = {f["priority"] for f in report.get("findings", [])}
+    found.update(f["priority"] for f in report.get("pending_findings", []) if not f.get("was_accepted"))
     for obs in report.get("endpoints", {}).values():
         found |= {c["priority"] for c in obs["checks"].values() if not c.get("accepted")}
     for value in report.get("exposure", {}).values():
         if not value["check"].get("accepted"):
             found.add(value["check"]["priority"])
+    if any(a.get("deployment", {}).get("state") == "unverified" for a in report.get("services", {}).values()):
+        found.add("high")
     return found - {None}
 
 
@@ -470,6 +451,12 @@ def run(inventory_path=None, url=None, evidence=None, sync=False, probe=False, v
         report["endpoints"] = {name: deepcopy(observations[a["url"]]) for name, a in assets.items() if a.get("url")}
     if verdicts:
         report["exposure"] = verdicts
+    for name, asset in assets.items():
+        binding = asset.get("deployment", {})
+        if binding.get("state") == "unverified":
+            reason = binding["reason"]
+            report.setdefault("notices", []).append(dict(key=f"deployment:{name}:{reason}",
+                                                        text=f"{name}: deployment unverified. {reason}"))
     acceptance.apply(report, entries)
     report["fix_plan"] = fix_plan(report["findings"])
     if baseline is not None:
@@ -524,8 +511,14 @@ def display(report, show_all=False):
         print(f"  COVERAGE  {msg}")
     for name, asset in report["services"].items():
         print(f"{name} ({asset['exposure']}, owner {asset['owner']}) | {len(asset['packages'])} package(s)")
+        binding = asset.get("deployment", {})
+        if binding.get("environment"):
+            print(f"  Deployment ({binding['environment']}): {binding['state']}"
+                  f" | build {binding.get('build_release', '?')} | running {binding.get('running_release', '?')}")
         for gap in asset["gaps"]:
             print(f"  COVERAGE  {gap}")
+    if report.get("pending_findings"):
+        print(f"{len(report['pending_findings'])} previous finding(s) awaiting verification.")
     findings = report["findings"]
     tally = Counter(f["priority"] for f in findings)
     accepted = report.get("accepted", [])
@@ -600,7 +593,7 @@ def display(report, show_all=False):
     if "changes" in report:
         print(f"\n{len(report['changes'])} finding change(s)")
         for row in report["changes"]:
-            print(f"  {row['status']}: {row['service']} {packages.label(row['package'])} {row['advisory']}")
+            print("  " + notify.change_line(row))
 
 
 # Commands
@@ -645,7 +638,7 @@ def watch(args):
     state.mkdir(parents=True, exist_ok=True)
     with lock(state / ".lock"):
         data = read(args.inventory)
-        sbom_errors = sbomgen.generate_all(args.inventory, data, args.tool) if args.refresh_sbom else {}
+        sbom_errors = sbomgen.generate_all(args.inventory, data, args.tool, preserve_bound=True) if args.refresh_sbom else {}
         latest, notified = state / "latest.json", state / "notified.json"
         baseline = read(latest) if latest.exists() else None
         report, sync_error = run(inventory_path=args.inventory, sync=True, probe=args.check_exposure,
@@ -653,7 +646,8 @@ def watch(args):
         if sync_error and baseline:
             # Keep the last good findings so the next successful run does not report them all as new.
             report.update(findings=baseline.get("findings", []), accepted=baseline.get("accepted", []),
-                          fix_plan=baseline.get("fix_plan", []), changes=[], carried_forward=baseline["generated"])
+                          fix_plan=baseline.get("fix_plan", []), changes=[], pending_findings=baseline.get("pending_findings", []),
+                          carried_forward=baseline.get("carried_forward", baseline["generated"]))
         sent = set(read(notified)) if notified.exists() else set()
         text, remember = notify.compose(report, baseline is None, args.alert_on, sent)
         print(text or "No changes since the last run.")
@@ -731,7 +725,28 @@ def main():
     watch_cmd.add_argument("--webhook-format", choices=["generic", "slack", "discord"], default="generic")
     watch_cmd.add_argument("--keep", type=int, default=30, help="reports to keep in the history (default 30)")
     watch_cmd.add_argument("--fail-on", choices=LEVELS)
+    bind = subs.add_parser("bind", help="record a built release ID and the SHA-256 of its SBOM")
+    bind.add_argument("--release-id", required=True)
+    bind.add_argument("--sbom", type=Path, required=True)
+    bind.add_argument("--out", type=Path, required=True)
+    capture = subs.add_parser("capture", help="record the immutable image ID of a running Docker container")
+    for field in ("service", "environment", "container"):
+        capture.add_argument("--" + field, required=True)
+    capture.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
+    if args.command == "bind":
+        if args.out.resolve() == args.sbom.resolve():
+            raise ValueError("output would overwrite the SBOM")
+        if not args.release_id.strip():
+            raise ValueError("supply the immutable ID of the release that produced this SBOM")
+        asset = read_bom(args.sbom.read_bytes())
+        save(args.out, dict(release_id=args.release_id, sbom_sha256=asset["sbom_sha256"]))
+        print(f"Saved build record to {args.out}")
+        return
+    if args.command == "capture":
+        save(args.out, deployment.capture(args.service, args.environment, args.container))
+        print(f"Saved runtime observation to {args.out}")
+        return
 
     if args.command == "discover":
         inputs = [p.resolve() for p in (args.records, args.inventory) if p]
@@ -779,13 +794,17 @@ def main():
     if inventory_path:
         data = read(inventory_path)
         inputs.extend(loc for s in data["services"] if (loc := sbomgen.location(inventory_path, s)))
+        for service in data["services"]:
+            spec = service.get("deployment", {})
+            if isinstance(spec, dict):
+                inputs.extend(inventory_path.parent / spec[k] for k in ("build", "runtime") if k in spec)
         if isinstance(data.get("accepted"), str):
             inputs.append(inventory_path.parent / data["accepted"])
     if getattr(args, "out", None) and args.out.resolve() in {p.resolve() for p in inputs}:
         raise ValueError("output would overwrite an input file")
     sbom_errors = {}
     if getattr(args, "refresh_sbom", False) and inventory_path:
-        sbom_errors = sbomgen.generate_all(inventory_path, read(inventory_path), args.tool)
+        sbom_errors = sbomgen.generate_all(inventory_path, read(inventory_path), args.tool, preserve_bound=True)
     if args.command == "sync":
         save(args.out, refresh(inventory(inventory_path, sbom_errors)))
         print(f"Saved evidence to {args.out}")

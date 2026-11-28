@@ -76,9 +76,10 @@ def generate(kind, target, out, tool):
     return out
 
 
-def generate_all(inventory_path, data, tool="auto"):
+def generate_all(inventory_path, data, tool="auto", *, preserve_bound=False):
     """Regenerate every SBOM that has a source. Returns {service: error} for failures."""
-    wanted = [s for s in data["services"] if s.get("source") or s.get("image")]
+    wanted = [s for s in data["services"] if (s.get("source") or s.get("image"))
+              and not (preserve_bound and "deployment" in s)]
     if not wanted:
         return {}
     chosen = pick(tool)

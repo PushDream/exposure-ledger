@@ -14,6 +14,8 @@ def counts(report):
     text = " · ".join(f"{level} {tally.get(level, 0)}" for level in LEVELS)
     if report.get("accepted"):
         text += f" · accepted {len(report['accepted'])}"
+    if report.get("pending_findings"):
+        text += f" · pending verification {len(report['pending_findings'])}"
     return text
 
 
@@ -27,6 +29,21 @@ def finding_line(prefix, row):
     fix = f" — fix: upgrade to {row['fixed']}" if row.get("fixed") else ""
     return (f"{prefix} {row['service']}: {packages.label(row['package'])} {row['advisory']}"
             f" — {row.get('summary') or row['advisory']}{fix}")
+
+
+def change_line(row):
+    before = row.get("previous_packages", [])
+    after = row.get("current_packages", [])
+    if row["status"] == "still affected after version change":
+        def versions(keys):
+            return ", ".join(packages.version(k) for k in keys)
+        return (f"STILL AFFECTED {row['service']}: {packages.osv_name(row['package'])} "
+                f"{versions(before)} -> {versions(after)} {row['advisory']} [{row['priority']}]")
+    if row["status"] == "absent from deployed release":
+        return f"ABSENT FROM DEPLOYED RELEASE {row['service']}: {row['advisory']} ({row['running_release']})"
+    if row["status"] == "no longer observed":
+        return f"ABSENT FROM SBOM {row['service']}: {packages.label(row['package'])} {row['advisory']}"
+    return f"{row['status']} {row['service']}: {packages.label(row['package'])} {row['advisory']}"
 
 
 def _within(priority, threshold):
@@ -59,8 +76,9 @@ def compose(report, first, alert_on, sent):
                     lines.append(finding_line(f"RAISED {old}->{new}", row))
             elif status == "acceptance ended" and _within(priority, threshold):
                 lines.append(finding_line(f"ACCEPTANCE ENDED {priority.upper()}", row))
-            elif status == "no longer observed" and _within(priority, threshold):
-                lines.append(finding_line("RESOLVED", row))
+            elif status in {"still affected after version change", "no longer observed",
+                            "absent from deployed release", "coverage uncertain"} and _within(priority, threshold):
+                lines.append(change_line(row))
         for row in report.get("endpoint_changes", []):
             lines.append(f"ENDPOINT {row['service']} {row['check']}: {row['before']} -> {row['after']}")
         for row in report.get("exposure_changes", []):
