@@ -91,13 +91,24 @@ def observe(url, timeout=8):
                                             "Review HSTS for browser-facing HTTPS services."))
                 break
         except ssl.SSLCertVerificationError as err:
+            action = "Verify the hostname, certificate chain and client trust store."
+            if err.verify_message == "certificate has expired":
+                action = "Check expiry dates in the certificate chain and renew the expired certificate."
+                checks["expiry"] = check("unknown", "TLS verification reported an expired certificate in the chain. "
+                                                    "The endpoint certificate's exact expiry date was unavailable.")
             checks["certificate"] = check("fail", err.verify_message, "high",
-                                          "Verify the hostname, certificate chain and client trust store.")
+                                          action)
             break
         except (OSError, http.client.HTTPException) as err:
-            kind = "DNS lookup failed" if isinstance(err, socket.gaierror) else "Connection or request failed"
-            checks["response"] = check("unknown", f"{kind}: {err}", "high",
-                                       "Check service availability from this machine.")
+            if isinstance(err, ConnectionResetError):
+                detail = f"Connection reset before an HTTP response was received ({err})."
+                action = "Retry from this machine and compare with a known working URL."
+                if secure and checks["certificate"]["state"] == "unknown":
+                    action += " The connection ended before certificate verification completed."
+            else:
+                kind = "DNS lookup failed" if isinstance(err, socket.gaierror) else "Connection or request failed"
+                detail, action = f"{kind}: {err}", "Check service availability from this machine."
+            checks["response"] = check("unknown", detail, "high", action)
             break
         finally:
             conn.close()

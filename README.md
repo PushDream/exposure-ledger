@@ -16,6 +16,8 @@ python3 ledger.py start
 
 Enter a URL and choose **Run check** to check HTTP and TLS from this computer. **Try the demo** opens a fictional report offline. **Choose JSON file** opens an existing Ledger report locally. From any report, you can return to the start screen or save a copy as HTML or JSON.
 
+For a certificate test, enter `https://expired.badssl.com`. If the TLS verifier reaches the expired certificate, the report shows **certificate has expired**. If the connection resets before verification finishes, the report shows **Inconclusive**. Retry and compare with `https://badssl.com`. A URL-only check does not assess software dependencies. [BadSSL test endpoints](https://badssl.com/)
+
 The interface uses a temporary loopback address and keeps the last five reports in memory. Choose **Quit** on the start screen or press Ctrl+C in the launcher's terminal to stop it. Use `start --no-browser` to print the local address without opening a tab.
 
 To save an inventory for repeated CLI audits, run the guided setup:

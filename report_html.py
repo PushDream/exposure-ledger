@@ -40,11 +40,12 @@ def h(value):
     return escape(str(value))
 
 
-def finding(priority, title, service, owner, fields):
+def finding(priority, title, service, owner, fields, inconclusive=False):
     tone = priority if priority in LEVELS else "review"
     details = "".join(f"<p><b>{h(label)}</b> {h(value)}</p>" for label, value in fields if value)
-    return (f'<details class="finding" data-priority="{h(tone)}"><summary><span class="badge {h(tone)}">'
-            f'{h(priority.title())}</span><strong>{h(title)}</strong><small>{h(service)} · {h(owner)}</small>'
+    badge = "Inconclusive" if inconclusive else priority.title()
+    return (f'<details class="finding" data-priority="{h(tone)}"><summary><span class="badge {"" if inconclusive else h(tone)}">'
+            f'{h(badge)}</span> <strong>{h(title)}</strong><small>{h(service)} · {h(owner)}</small>'
             f'</summary><div class="body">{details}</div></details>')
 
 
@@ -63,8 +64,11 @@ def render(report, technical):
                                             services.get(service, {}).get("owner", "Owner unspecified"), fields)))
     for kind, name, key, check in notify.open_checks(report):
         fields = [("Check", key), ("Action", check.get("action")), ("Evidence", check.get("detail"))]
+        inconclusive = check.get("state") == "unknown"
+        if inconclusive:
+            fields.insert(1, ("Follow-up priority", check["priority"].title()))
         rows.append((check["priority"], finding(check["priority"], check.get("detail") or key, name,
-                                                services.get(name, {}).get("owner", kind.title()), fields)))
+                                                services.get(name, {}).get("owner", kind.title()), fields, inconclusive)))
     rows.sort(key=lambda r: LEVELS.index(r[0]) if r[0] in LEVELS else len(LEVELS))
     gaps = list(report.get("gaps") or []) + list((report.get("surface") or {}).get("gaps") or [])
     gaps.extend(f"{name}: {gap}" for name, asset in services.items() for gap in asset.get("gaps", []))
@@ -95,12 +99,16 @@ def render(report, technical):
                        f'{h(", ".join(plan.get("services", [])))}</p></div>')
     plan_html = ('<section><h2 class="sectionhead">Fix plan</h2><div class="panel">' + "".join(actions) +
                  '</div></section>') if actions else ""
-    counts = [(len(services), "Services"), (len(report.get("findings", [])), "Dependency findings"),
-              (len(rows) - len(report.get("findings", [])), "Open checks")]
+    dependency_count = len(report.get("findings", []))
+    dependency_stat = (dependency_count, "Dependency findings")
+    if report.get("source") == "Endpoint checks only" and not dependency_count:
+        dependency_stat = ("Not assessed", "Dependencies")
+    counts = [(len(services), "Services"), dependency_stat,
+              (len(rows) - dependency_count, "Open checks")]
     stats = "".join(f'<div class="stat"><strong>{v}</strong><span>{label}</span></div>' for v, label in counts)
     options = "".join(f'<option value="{level}">{level.title()}</option>' for level in LEVELS if any(p == level for p, _ in rows))
     controls = ('<div class="filters" hidden><div class="field"><label for="search">Search findings</label><input type="search" id="search"'
-                ' placeholder="Service, package, or advisory"></div><div class="field"><label for="priority">Priority</label><select id="priority">'
+                ' placeholder="Service, package, or advisory"></div><div class="field"><label for="priority">Follow-up priority</label><select id="priority">'
                 '<option value="">All priorities</option>' + options + '</select></div></div>') if rows else ""
     stamp = report.get("generated", "")
     try:

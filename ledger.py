@@ -636,7 +636,9 @@ def display(report, show_all=False):
     findings = report["findings"]
     tally = Counter(f["priority"] for f in findings)
     accepted = report.get("accepted", [])
-    if report["source"] != "Surface only":
+    if report["source"] == "Endpoint checks only" and not findings:
+        print("\nDependencies were not assessed in this run.")
+    elif report["source"] != "Surface only":
         print(f"\n{len(findings)} open finding(s): " + " · ".join(f"{level} {tally.get(level, 0)}" for level in LEVELS)
               + (f" · accepted {len(accepted)}" if accepted else ""))
     compact, hidden = [], 0
@@ -721,7 +723,7 @@ def display(report, show_all=False):
         for row in report["changes"]:
             print("  " + notify.change_line(row))
     if report.get("metrics"):
-        display_metrics(report["metrics"], report["source"] != "Surface only")
+        display_metrics(report["metrics"], bool(findings) or report["source"] not in ("Surface only", "Endpoint checks only"))
 
 
 def display_surface(section, generated):

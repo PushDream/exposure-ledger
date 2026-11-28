@@ -80,6 +80,29 @@ class EndpointTests(unittest.TestCase):
         self.assertIn(dict(service="svc", check="response", before="pass", after="unknown"),
                       endpoint.compare({"svc": before}, {"svc": after}))
 
+    def test_report_distinguishes_reset_from_expired_certificate(self):
+        url = "https://fixture.test/"
+        with patch("endpoint.http.client.HTTPSConnection") as connection:
+            connect = connection.return_value.connect
+            connect.side_effect = ConnectionResetError(54, "Connection reset by peer")
+            report, _ = ledger.run(url=url)
+            checks = report["endpoints"][url]["checks"]
+            self.assertEqual(checks["certificate"]["state"], "unknown")
+            self.assertIn("before certificate verification", checks["response"]["action"])
+            html = ledger.browser_report(report)
+            self.assertIn(">Inconclusive</span>", html)
+            self.assertIn("Not assessed", html)
+            self.assertNotIn(">High</span>", html)
+
+            expired = ssl.SSLCertVerificationError()
+            expired.verify_message = "certificate has expired"
+            connect.side_effect = expired
+            report, _ = ledger.run(url=url)
+            checks = report["endpoints"][url]["checks"]
+            self.assertEqual(checks["certificate"]["state"], "fail")
+            self.assertIn("exact expiry date", checks["expiry"]["detail"])
+            self.assertIn(">High</span>", ledger.browser_report(report))
+
     @unittest.skipUnless(shutil.which("openssl"), "test certificate generation requires OpenSSL")
     def test_verified_tls_expiry_and_untrusted_chain(self):
         with tempfile.TemporaryDirectory() as directory:
