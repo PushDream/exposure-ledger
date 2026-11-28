@@ -6,15 +6,19 @@ Python 3.11 or newer. Standard library only. Reports, comparisons and VEX export
 
 ## Start here
 
-From the repository directory, run the offline demo:
+On a Mac, double-click **Start Exposure Ledger.command** in the project folder. The start screen opens in your browser. The launcher uses Python 3.11 or newer.
+
+From a terminal, run:
 
 ```sh
-python3 ledger.py demo
+python3 ledger.py start
 ```
 
-Open the HTML file at the printed path. The demo uses fictional data. You can search for a service, owner, package or advisory, filter by priority, and expand a finding to see its evidence. The file works offline.
+Enter a URL and choose **Run check** to check HTTP and TLS from this computer. **Try the demo** opens a fictional report offline. **Choose JSON file** opens an existing Ledger report locally. From any report, you can return to the start screen or save a copy as HTML or JSON.
 
-To check your own service, run the guided setup:
+The interface uses a temporary loopback address and keeps the last five reports in memory. Choose **Quit** on the start screen or press Ctrl+C in the launcher's terminal to stop it. Use `start --no-browser` to print the local address without opening a tab.
+
+To save an inventory for repeated CLI audits, run the guided setup:
 
 ```sh
 python3 ledger.py init
@@ -89,6 +93,7 @@ Every entry needs a `url`, an SBOM or a source. Top-level `accepted` holds accep
 
 | Command | Network | Does |
 | --- | --- | --- |
+| `start [--no-browser]` | Local browser and the service you choose to check | Open the start screen. |
 | `demo [--html FILE]` | None | Create and explore a sample browser report. |
 | `init [--out FILE]` | None | Set up a service through interactive prompts. |
 | `bind --release-id ID --sbom FILE --out BUILD` | None | Bind a build’s immutable release ID to its SBOM bytes. |

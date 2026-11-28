@@ -75,10 +75,14 @@ def save(path, data):
         f.write("\n")
 
 
-def write_html(path, report):
+def browser_report(report):
     with contextlib.redirect_stdout(io.StringIO()) as text:
         display(report, show_all=True)
-    document = report_html.render(report, text.getvalue())
+    return report_html.render(report, text.getvalue())
+
+
+def write_html(path, report):
+    document = browser_report(report)
     with atomic_output(path) as f:
         f.write(document)
     print(f"Open the browser report: {path.resolve()}")
@@ -853,14 +857,30 @@ def watch(args):
     return gate(report, args.fail_on, args.require_complete, sync_error)
 
 
+def offline_demo():
+    folder = Path(__file__).resolve().parent / "examples"
+    return run(inventory_path=folder / "inventory.json", evidence=read(folder / "demo-evidence.json"),
+               endpoints=False)[0]
+
+
+def start_interface(open_browser=True):
+    import launcher
+    app = launcher.LocalApp(lambda url: run(url=url)[0], offline_demo, browser_report, REPORT_FORMATS)
+    launcher.serve(app, open_browser)
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, epilog="Start with: python3 ledger.py demo")
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Start with: python3 ledger.py start")
     if len(sys.argv) == 1:
-        print("Exposure Ledger\n\nTry an offline sample report:  python3 ledger.py demo"
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            return start_interface()
+        print("Exposure Ledger\n\nOpen the local start screen:    python3 ledger.py start\n\nTry an offline sample report:  python3 ledger.py demo"
               "\nSet up your first service:      python3 ledger.py init"
               "\nSee every command:              python3 ledger.py --help")
         return
     subs = parser.add_subparsers(dest="command", required=True)
+    start = subs.add_parser("start", help="open the local browser interface")
+    start.add_argument("--no-browser", action="store_true", help="print the local address without opening a tab")
     demo = subs.add_parser("demo", help="create an offline sample report you can open in a browser")
     init = subs.add_parser("init", help="set up your first service interactively")
     init.add_argument("--out", type=Path, default=Path("local/inventory.json"))
@@ -946,6 +966,8 @@ def main():
     for cmd in (demo, audit, run_cmd, show):
         cmd.add_argument("--html", type=Path, metavar="FILE", help="write a standalone browser report")
     args = parser.parse_args()
+    if args.command == "start":
+        return start_interface(not args.no_browser)
     if args.command == "init":
         onboarding.initialize(args.out, read_bom)
         return
@@ -955,9 +977,7 @@ def main():
         inputs = {p.resolve() for p in folder.glob("*.json")}
         if path.resolve() in inputs:
             raise ValueError("output would overwrite a demo input")
-        report, _ = run(inventory_path=folder / "inventory.json", evidence=read(folder / "demo-evidence.json"),
-                        endpoints=False)
-        write_html(path, report)
+        write_html(path, offline_demo())
         return
     if args.command == "bind":
         if args.out.resolve() == args.sbom.resolve():
