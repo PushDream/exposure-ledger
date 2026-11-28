@@ -6,7 +6,7 @@ Python 3.11 or newer. Standard library only. Reports, comparisons and VEX export
 
 What it does that dependency scanners usually don't:
 
-- **Proves exposure.** Public DNS, Shodan's scan history and an optional external vantage point show whether a service labelled "private" answers from the internet. A mismatch is its own urgent finding, and proven exposure ranks the service's vulnerabilities as internet-facing.
+- **Checks exposure.** Public DNS and Shodan provide address-level evidence. An HTTP response from a public peer during an external run confirms the configured endpoint is reachable from that vantage. For a private-labelled service, that confirmation raises an urgent finding.
 - **Explains every priority.** For example: "high severity (CVSS 7.5), internet-facing; EPSS 31% chance of exploitation within 30 days".
 - **Plans the fix.** One upgrade per package, ordered by the most serious finding it clears: "lodash 4.17.20 -> 4.17.21 clears 4 advisories".
 - **Keeps a ledger of accepted risks.** Each acceptance records who, why and until when. It expires back into the open list, and it stops applying the day the vulnerability lands in CISA KEV. Accepted risks export as CycloneDX VEX.
@@ -92,7 +92,7 @@ A KEV match establishes known exploitation in the wild, and a KEV entry linked t
 
 1. **Where does the internet resolve this name?** Public DNS over HTTPS (Cloudflare, falling back to Google). A name that resolves only to private addresses, or not at all, is "not public".
 2. **Has anyone on the internet seen this port open?** [Shodan InternetDB](https://internetdb.shodan.io), which lists the ports Shodan's own scanners found open on an address. The ledger scans nothing itself. Shodan's data can be days old, and on shared hosting or a CDN it describes the shared address.
-3. **Did the service answer a request from outside?** A run with `--vantage external` (for example a scheduled CI job) that gets an HTTP response proves reachability directly.
+3. **Did the service answer a request from outside?** Run from outside your network with `--vantage external`. Confirmation requires an HTTP response from a globally routable peer IP. The flag records the operator’s description of the vantage.
 
 | Label | Evidence | Result |
 | --- | --- | --- |
@@ -121,11 +121,11 @@ Services without a URL are listed as "not verified".
 - An acceptance that matches nothing produces a notice, so stale decisions get cleaned up.
 - `status: "not_affected"` needs a CycloneDX justification and exports as `not_affected`. Plain acceptances export as `exploitable` with response `will_not_fix`. Open findings export as `in_triage`. VEX entries point back into the original SBOM by BOM-Link when the SBOM has a serial number.
 
-Accepted findings and checks do not count for `--fail-on` or alerts.
+Endpoint acceptances apply per service, including when several services share a URL. The KEV override accepts only JSON booleans. Accepted findings and checks do not count for `--fail-on` or alerts.
 
 ## Fix plan
 
-Each report ends with one upgrade per package: the lowest version that clears every advisory with a published fix, how many advisories that clears at each priority, and how many have no fix yet. Debian and Ubuntu versions are compared with dpkg's rules. Other ecosystems use a careful heuristic, so check the target against the package's own release notes before upgrading across a major version.
+For each package, the planner compares candidate fixed releases against the saved OSV ranges and affected versions, including reintroductions and records merged under a shared advisory ID. It recommends the lowest common verified candidate and reports how many advisories it clears. When individual fixes conflict, it withholds the combined recommendation. Older evidence files can still show an individual reported fix. Run `sync` again to collect the ranges required for a verified plan. Debian and Ubuntu versions are compared with dpkg's rules. Other ecosystems use a careful heuristic, so check the target against the package's own release notes before upgrading across a major version.
 
 ## Watching and alerts
 

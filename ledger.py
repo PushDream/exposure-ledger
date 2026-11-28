@@ -1,5 +1,6 @@
 """Evidence-based exposure triage for deployed services."""
 from collections import Counter, deque
+from copy import deepcopy
 import argparse
 import concurrent.futures
 import contextlib
@@ -220,6 +221,8 @@ def trim(vuln, key):
     label = (vuln.get("database_specific") or {}).get("severity")
     if isinstance(label, str):
         record["database_severity"] = label
+    # Keep package-specific boundaries for offline evaluation of a combined upgrade.
+    record["affected"] = [{k: a[k] for k in ("ranges", "versions") if k in a} for a in affected]
     record["fixed"] = scoring.fixed_version(affected, packages.version(key), packages.version_scheme(key))
     return record
 
@@ -271,7 +274,7 @@ def refresh(assets):
                 gaps=gaps, packages=matches)
 
 
-def make_finding(service, asset, key, records, ids, related, kev, epss, public):
+def make_finding(service, asset, key, records, ids, related, kev, epss, public, candidates):
     display = {}
     for record in records:
         for value in [record["id"], *(record.get("aliases") or []), *(record.get("upstream") or [])]:
@@ -287,7 +290,12 @@ def make_finding(service, asset, key, records, ids, related, kev, epss, public):
     exploited = sorted(i for i in ids if i in kev)
     known = [epss[c] for c in cve_ids if c in epss]
     likely = max(known, key=lambda e: e["score"]) if known else None
-    fixed = scoring.highest([r.get("fixed") for r in records], packages.version_scheme(key))
+    scheme = packages.version_scheme(key)
+    verified = [target for target in candidates
+                if all(scoring.clears_record(r, target, scheme) for r in records)]
+    fixed = verified[0] if verified else None
+    if all("affected" not in r for r in records):
+        fixed = scoring.highest([r.get("fixed") for r in records], scheme)
     unimportant = any(r.get("distro_urgency") == "unimportant" for r in records)
     priority, reason = scoring.rank(sev, public, likely and likely["score"], bool(exploited), cvss, unimportant)
     return dict(service=service, package=key, advisory=display.get(primary, primary),
@@ -296,7 +304,7 @@ def make_finding(service, asset, key, records, ids, related, kev, epss, public):
                 severity=sev, cvss=cvss, cvss_vector=vector, epss=likely, kev=exploited,
                 actions=sorted({kev[i]["action"] for i in exploited if kev[i].get("action")}),
                 ransomware=any(kev[i].get("ransomware") == "Known" for i in exploited),
-                fixed=fixed, priority=priority, reason=reason,
+                fixed=fixed, verified_fixes=verified, priority=priority, reason=reason,
                 dependency_path=asset["dependency_paths"].get(key))
 
 
@@ -317,8 +325,10 @@ def analyze(assets, evidence, effective=None):
                 asset["gaps"].append(f"missing advisory lookup: {packages.label(key)}")
                 asset["lookup_gaps"].append(key)
                 continue
-            for records, ids, related in scoring.group(evidence["packages"][key]):
-                findings.append(make_finding(name, asset, key, records, ids, related, kev, epss, public))
+            advisories = evidence["packages"][key]
+            candidates = scoring.upgrade_candidates(advisories, packages.version(key), packages.version_scheme(key))
+            for records, ids, related in scoring.group(advisories):
+                findings.append(make_finding(name, asset, key, records, ids, related, kev, epss, public, candidates))
     findings.sort(key=lambda f: (LEVELS.index(f["priority"]), -scoring.SEVERITY_RANK[f["severity"]],
                                  -((f["epss"] or {}).get("score") or 0), f["package"], f["advisory"], f["service"]))
     return dict(format=REPORT, generated=now().isoformat(), source=evidence["source"],
@@ -333,12 +343,17 @@ def fix_plan(findings):
         by_package.setdefault(finding["package"], []).append(finding)
     plan = []
     for key, items in by_package.items():
-        fixable = [f for f in items if f.get("fixed")]
-        target = scoring.highest([f["fixed"] for f in fixable], packages.version_scheme(key))
-        plan.append(dict(package=key, target=target,
-                         advisories=len({f["advisory"] for f in fixable}),
-                         unfixed=len({f["advisory"] for f in items if not f.get("fixed")}),
-                         priorities=dict(Counter(f["priority"] for f in fixable)),
+        fixable = [f for f in items if f.get("verified_fixes") or f.get("fixed")]
+        options = [set(f.get("verified_fixes", [])) for f in fixable]
+        ordered = fixable[0].get("verified_fixes", []) if fixable else []
+        target = next((v for v in ordered if all(v in versions for versions in options)), None)
+        cleared = fixable if target else []
+        issue = None if target or not fixable else "No common upgrade verified by the saved advisory ranges"
+        cleared_ids = {f["advisory"] for f in cleared}
+        plan.append(dict(package=key, target=target, issue=issue,
+                         advisories=len(cleared_ids),
+                         unfixed=len({f["advisory"] for f in items if f["advisory"] not in cleared_ids}),
+                         priorities=dict(Counter(f["priority"] for f in cleared)),
                          services=sorted({f["service"] for f in items}),
                          top=min((f["priority"] for f in items), key=LEVELS.index)))
     plan.sort(key=lambda p: (p["target"] is None, LEVELS.index(p["top"]), -p["advisories"], p["package"]))
@@ -452,7 +467,7 @@ def run(inventory_path=None, url=None, evidence=None, sync=False, probe=False, v
                 asset["gaps"].append("Advisory lookup unavailable for this run")
                 asset["lookup_gaps"] = list(asset["packages"])
     if endpoints:
-        report["endpoints"] = {name: observations[a["url"]] for name, a in assets.items() if a.get("url")}
+        report["endpoints"] = {name: deepcopy(observations[a["url"]]) for name, a in assets.items() if a.get("url")}
     if verdicts:
         report["exposure"] = verdicts
     acceptance.apply(report, entries)
@@ -489,7 +504,7 @@ def _finding_detail(f):
         ransomware = " Used in ransomware campaigns." if f.get("ransomware") else ""
         print(f"          Known exploited: {', '.join(f['kev'])}.{ransomware} {' '.join(f['actions'])}")
     if "fixed" in f:
-        print(f"          Fix: upgrade to {f['fixed']}" if f["fixed"] else "          Fix: no fixed version published")
+        print(f"          Reported fix: {f['fixed']}" if f["fixed"] else "          Fix: no verified upgrade in this evidence")
     if f.get("related"):
         print(f"          Fixed together in: {', '.join(f['related'])}")
     if f.get("dependency_path"):
@@ -541,11 +556,14 @@ def display(report, show_all=False):
         print("\nFix plan")
         for number, p in enumerate(plan[:10], 1):
             levels = ", ".join(f"{level} {p['priorities'][level]}" for level in LEVELS if p["priorities"].get(level))
-            rest = f"; {p['unfixed']} without a fix" if p["unfixed"] else ""
+            rest = f"; {p['unfixed']} without a verified fix" if p["unfixed"] else ""
             print(f"  {number}. {packages.label(p['package'])} -> {p['target']}: clears {p['advisories']} "
                   f"advisory(ies) ({levels}) in {', '.join(p['services'])}{rest}")
         if len(plan) > 10:
             print(f"  … {len(plan) - 10} more upgrade(s) in the saved report")
+    for p in report.get("fix_plan", []):
+        if p.get("issue"):
+            print(f"  {packages.label(p['package'])}: {p['issue']}")
     if accepted:
         print("\nAccepted risks")
         for f in accepted:
@@ -676,7 +694,7 @@ def main():
     audit.add_argument("--check-exposure", action="store_true",
                        help="look up public DNS (Cloudflare/Google) and Shodan InternetDB for each endpoint")
     audit.add_argument("--vantage", choices=["unspecified", "internal", "external"], default="unspecified",
-                       help="where this run is from; an answer from an external vantage proves reachability")
+                       help="network vantage of this run; external HTTP responses require a public peer to confirm reachability")
     audit.add_argument("--refresh-sbom", action="store_true", help="regenerate SBOMs for entries with a source")
     audit.add_argument("--tool", choices=["auto", "trivy", "syft"], default="auto")
     audit.add_argument("--previous", type=Path)

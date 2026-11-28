@@ -44,6 +44,8 @@ def evidence(found, kev=None, epss=None):
 
 def record(id_, aliases=(), fixed=None, vector=None, label=None, summary=None):
     rec = {"id": id_, "aliases": list(aliases), "summary": summary or f"summary of {id_}", "fixed": fixed}
+    if fixed:
+        rec["affected"] = [{"ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": fixed}]}]}]
     if vector:
         rec["severity"] = [{"type": "CVSS_V3", "score": vector}]
     if label:
@@ -83,6 +85,7 @@ class ScoringTests(unittest.TestCase):
         cases = [("4.17.20", "4.17.21", "npm", -1), ("2.0.0-rc1", "2.0.0", "npm", -1), ("1.0", "1.0.0", "pypi", 0),
                  ("1.0a1", "1.0", "pypi", -1), ("1.0.post1", "1.0", "pypi", 1), ("1.1.1w-r1", "1.1.1-r0", "alpine", 1),
                  ("1.1.1a", "1.1.1", "alpine", 1), ("v1.2.10", "v1.2.9", "golang", 1), ("1.0-SNAPSHOT", "1.0", "maven", -1),
+                 ("2.0.0-1", "2.0.0", "npm", -1), ("2.0.0-2", "2.0.0-alpha", "npm", -1),
                  ("2.14.1", "2.15.0", "maven", -1), ("3.0.11-1~deb12u1", "3.0.11-1~deb12u2", "debian", -1),
                  ("3.0.11-1~deb12u2", "3.0.11-1", "debian", -1), ("1:1.0-1", "2.0-1", "debian", 1),
                  ("2.36-9+deb12u4", "2.36-9+deb12u10", "debian", -1)]
@@ -99,6 +102,28 @@ class ScoringTests(unittest.TestCase):
         self.assertIsNone(scoring.fixed_version(open_ended, "1.0.0", "npm"))
         last = [{"ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"last_affected": "1.2.0"}]}]}]
         self.assertIsNone(scoring.fixed_version(last, "1.0.0", "npm"))
+
+    def test_reintroduced_advisory_rejects_target_until_next_fix(self):
+        events = [{"introduced": "0"}, {"fixed": "1.1.0"}, {"introduced": "2.0.0"}]
+        affected = {"ranges": [{"type": "SEMVER", "events": events}]}
+        other = {"ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "2.1.0"}]}]}
+        records = [{"affected": [entry]} for entry in (affected, other)]
+        def common():
+            return [v for v in scoring.upgrade_candidates(records, "1.0.0", "npm")
+                    if all(scoring.clears_record(r, v, "npm") for r in records)]
+        self.assertEqual(common(), [])
+        events.append({"fixed": "2.2.0"})
+        self.assertEqual(common(), ["2.2.0"])
+        affected["versions"] = ["2.2.0"]
+        self.assertEqual(common(), [])
+
+    def test_unknown_ranges_and_inclusive_upper_bound(self):
+        def clears(target, span):
+            return scoring.clears_record({"affected": [{"ranges": [span]}]}, target, "npm")
+        span = {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"last_affected": "2.0.0"}]}
+        self.assertFalse(clears("2.0.0", span))
+        self.assertTrue(clears("2.0.1", span))
+        self.assertFalse(clears("2.0.1", dict(span, type="GIT")))
 
     def test_rank(self):
         cases = [(("low", True, None, True), "urgent"), (("low", False, None, True), "high"),
@@ -176,6 +201,8 @@ class PackageTests(unittest.TestCase):
         affected = [{"package": {"name": "lodash-es", "ecosystem": "npm"}, "ranges": []},
                     {"package": {"name": "lodash", "ecosystem": "npm"}, "ranges": []}]
         self.assertEqual([a["package"]["name"] for a in packages.matching_affected(affected, LODASH)], ["lodash"])
+        self.assertEqual(packages.matching_affected(affected[:1], LODASH), [])
+        self.assertEqual(packages.matching_affected([{"package": {"name": "lodash", "ecosystem": "PyPI"}}], LODASH), [])
         pypi = [{"package": {"name": "Python_Dateutil", "ecosystem": "PyPI"}}]
         self.assertEqual(len(packages.matching_affected(pypi, "pkg:pypi/python-dateutil@2.8.0")), 1)
 
@@ -188,7 +215,7 @@ class AnalysisTests(unittest.TestCase):
                             [comp("l", LODASH), comp("r", REQUESTS)])
         self.evidence = evidence({
             LODASH: [record("GHSA-aaaa", ["CVE-2021-23337"], "4.17.21", HIGH_VECTOR, summary="Command injection"),
-                     record("GHSA-bbbb", ["CVE-2020-28500"], "4.17.19", MEDIUM_VECTOR)],
+                     record("GHSA-bbbb", ["CVE-2020-28500"], "4.18.0", MEDIUM_VECTOR)],
             REQUESTS: [record("GHSA-cccc", ["CVE-2024-35195"], "2.32.0", label="MODERATE"),
                        record("PYSEC-2024-60", ["CVE-2024-35195"], "2.32.0")]},
             kev={"CVE-2021-23337": {"action": "Patch it.", "ransomware": "Known"}},
@@ -207,8 +234,32 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(by_id["CVE-2020-28500"]["priority"], "high")  # medium, public, EPSS 30%
         self.assertEqual(by_id["CVE-2024-35195"]["severity"], "medium")
         plan = {p["package"]: p for p in report["fix_plan"]}
-        self.assertEqual((plan[LODASH]["target"], plan[LODASH]["advisories"]), ("4.17.21", 2))
+        self.assertEqual((plan[LODASH]["target"], plan[LODASH]["advisories"]), ("4.18.0", 2))
         self.assertEqual(report["fix_plan"][0]["package"], LODASH)
+
+    def test_plan_checks_reintroductions_and_later_fixes(self):
+        def advisory(identifier, events):
+            return ledger.trim({"id": identifier, "affected": [
+                {"package": {"ecosystem": "npm", "name": "lodash"},
+                 "ranges": [{"type": "SEMVER", "events": events}]}]}, LODASH)
+
+        events = [{"introduced": "0"}, {"fixed": "4.18.0"}, {"introduced": "5.0.0"}]
+        second = advisory("B", [{"introduced": "0"}, {"fixed": "5.1.0"}])
+        def plan(events):
+            return self.report(evidence({LODASH: [advisory("A", events), second], REQUESTS: []}))["fix_plan"][0]
+
+        conflict = plan(events)
+        self.assertEqual((conflict["target"], conflict["advisories"]), (None, 0))
+        self.assertTrue(conflict["issue"])
+        repaired = plan([{"fixed": "5.2.0"}, *events])  # OSV events can arrive unordered
+        self.assertEqual((repaired["target"], repaired["advisories"]), ("5.2.0", 2))
+
+    def test_saved_evidence_without_ranges_cannot_verify_upgrade(self):
+        old = {"id": "A", "fixed": "4.18.0"}
+        result = self.report(evidence({LODASH: [old], REQUESTS: []}))
+        self.assertEqual(result["findings"][0]["fixed"], "4.18.0")
+        self.assertEqual(result["fix_plan"][0]["advisories"], 0)
+        self.assertIsNone(result["fix_plan"][0]["target"])
 
     def test_alias_change_is_not_a_new_finding(self):
         first = evidence({LODASH: [record("GHSA-aaaa")], REQUESTS: []})
@@ -273,6 +324,30 @@ class AcceptanceTests(unittest.TestCase):
         covered = acceptance.apply(self.base(kev=["CVE-1"]), [self.entry(covers_kev=True)], TODAY)
         self.assertEqual(len(covered["accepted"]), 1)
 
+    def test_kev_override_requires_json_boolean(self):
+        for bad in ("false", "true", 0, 1, None, [], {}):
+            entry = self.entry(covers_kev=bad)
+            with self.subTest(value=bad), self.assertRaisesRegex(ValueError, "covers_kev"):
+                acceptance.load("inventory.json", {"accepted": [entry]})
+            self.assertTrue(acceptance.apply(self.base(kev=["CVE-1"]), [entry], TODAY)["findings"])
+        accepted = acceptance.load("inventory.json", {"accepted": [self.entry(covers_kev=False)]})
+        self.assertTrue(acceptance.apply(self.base(kev=["CVE-1"]), accepted, TODAY)["findings"])
+
+    def test_shared_endpoint_acceptance_is_service_scoped(self):
+        with tempfile.TemporaryDirectory() as folder:
+            inventory = Path(folder) / "inventory.json"
+            url = "https://shared.example/"
+            services = [dict(name=name, url=url, owner=name, exposure="private") for name in ("web", "api")]
+            entry = self.entry(id="response", expires="2099-01-01")
+            ledger.save(inventory, dict(services=services, accepted=[entry]))
+            obs = {"checks": {"response": endpoint.check("fail", "HTTP 503", "high")}}
+            with patch.object(endpoint, "observe", return_value=obs) as observe:
+                report, _ = ledger.run(inventory_path=inventory)
+            observe.assert_called_once_with(url)
+            self.assertIn("accepted", report["endpoints"]["web"]["checks"]["response"])
+            self.assertNotIn("accepted", report["endpoints"]["api"]["checks"]["response"])
+            self.assertEqual(ledger.gate(report, "high"), 3)
+
     def test_checks_package_scope_and_unused(self):
         entries = [self.entry(id="hsts", reason="GitHub Pages cannot send HSTS"),
                    self.entry(package="pkg:npm/other"), self.entry(id="CVE-404")]
@@ -309,7 +384,11 @@ class ExposureTests(unittest.TestCase):
         reachable = fake_fetch({DOH + "AAAA": {"Status": 0}, DOH + "A": {"Status": 0, "Answer": [
             {"type": 5, "data": "edge.example.net."}, {"type": 1, "data": "203.0.114.7"}]},
             "https://internetdb.shodan.io/203.0.114.7": {"ports": [22, 443]}})
-        self.assertEqual(exposure.probe("https://app.example.com/", reachable)["state"], "internet-reachable")
+        passive = exposure.probe("https://app.example.com/", reachable)
+        self.assertEqual(passive["state"], "publicly resolvable")
+        self.assertIn("443", passive["evidence"])
+        verdict = exposure.assess("private", passive)
+        self.assertEqual((verdict["check"]["priority"], verdict["effective"]), ("high", "private"))
         unseen = fake_fetch({DOH + "AAAA": {"Status": 0}, DOH + "A": {"Status": 0, "Answer": [{"type": 1, "data": "203.0.114.7"}]},
                              "https://internetdb.shodan.io/": 404})
         self.assertEqual(exposure.probe("https://app.example.com/", unseen)["state"], "publicly resolvable")
@@ -320,25 +399,37 @@ class ExposureTests(unittest.TestCase):
         self.assertEqual(exposure.probe("https://app.example.com/", broken)["state"], "unknown")
 
     def test_assess(self):
-        probed = {"state": "internet-reachable", "evidence": "seen"}
+        probed = {"state": "publicly resolvable", "evidence": "address seen"}
         verdict = exposure.assess("private", probed)
-        self.assertEqual((verdict["check"]["priority"], verdict["effective"]), ("urgent", "public"))
+        self.assertEqual((verdict["check"]["priority"], verdict["effective"]), ("high", "private"))
         self.assertEqual(exposure.assess("public", {"state": "not public", "evidence": "x"})["check"]["priority"], "review")
-        external = exposure.assess("unknown", None, {"vantage": "external", "http_status": 200})
+        external = exposure.assess("unknown", None, {"vantage": "external", "http_status": 200, "peer": "8.8.8.8"})
         self.assertEqual((external["observed"], external["effective"]), ("internet-reachable", "public"))
         self.assertEqual(exposure.assess("public", probed)["check"]["state"], "pass")
+
+    def test_external_response_requires_public_unicast_peer(self):
+        for peer in (None, "invalid", "127.0.0.1", "::1", "10.0.0.1", "100.64.0.1", "fe80::1",
+                     "224.0.0.1", "::ffff:127.0.0.1"):
+            with self.subTest(peer=peer):
+                observation = {"vantage": "external", "http_status": 200, "peer": peer}
+                verdict = exposure.assess("private", observation=observation)
+                self.assertEqual((verdict["observed"], verdict["effective"]), ("unknown", "private"))
+        for vantage, status in (("internal", 200), ("external", None)):
+            verdict = exposure.assess("private", observation={"vantage": vantage, "peer": "8.8.8.8",
+                                                              "http_status": status})
+            self.assertEqual(verdict["observed"], "unknown")
 
     def test_proven_exposure_raises_dependency_priority(self):
         with tempfile.TemporaryDirectory() as folder:
             ws = Workspace(folder, [{"name": "api", "owner": "me", "exposure": "private",
                                      "url": "https://app.example.com/"}], [comp("l", LODASH)])
             ev = evidence({LODASH: [record("GHSA-aaaa", fixed="4.17.21", vector=HIGH_VECTOR)]})
-            obs = {"url": "https://app.example.com/", "observed": "now", "http_status": 200,
+            obs = {"url": "https://app.example.com/", "observed": "now", "http_status": 200, "peer": "203.0.114.7",
                    "checks": {"https": endpoint.check("pass", "HTTPS configured")}}
             answers = fake_fetch({DOH + "AAAA": {"Status": 0}, DOH + "A": {"Status": 0, "Answer": [
                 {"type": 1, "data": "203.0.114.7"}]}, "https://internetdb.shodan.io/": {"ports": [443]}})
             with patch.object(endpoint, "observe", return_value=obs), patch.object(ledger, "fetch", answers):
-                report, _ = ledger.run(inventory_path=ws.inventory, evidence=ev, probe=True)
+                report, _ = ledger.run(inventory_path=ws.inventory, evidence=ev, probe=True, vantage="external")
             self.assertEqual(report["exposure"]["api"]["check"]["priority"], "urgent")
             self.assertEqual(report["findings"][0]["priority"], "high")  # ranked as public, not private
             self.assertEqual(ledger.gate(report, "urgent"), 3)

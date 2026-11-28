@@ -3,5 +3,5 @@
   "kev":{"DEMO-CVE-1":{"action":"Apply the example vendor update.","ransomware":"Unknown","added":"2026-11-20"}},
   "epss":{},"epss_date":null,"gaps":[],
   "packages":{"pkg:npm/demo-renderer@1.0.0":[{"id":"DEMO-1","aliases":["DEMO-CVE-1"],"summary":"Simulated renderer advisory",
-    "severity":[{"type":"CVSS_V3","score":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}],"fixed":"1.0.1"}]}
+    "severity":[{"type":"CVSS_V3","score":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}],"fixed":"1.0.1","affected":[{"ranges":[{"type":"SEMVER","events":[{"introduced":"0"},{"fixed":"1.0.1"}]}]}]}]}
 }

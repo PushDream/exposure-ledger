@@ -5,7 +5,7 @@ Two passive sources and one active one:
   internet resolves the hostname to;
 - Shodan's free InternetDB shows which ports Shodan's own scanners have recently found open on
   those addresses (nothing is scanned by this tool);
-- with --vantage external, an HTTP answer to a run from outside the network proves reachability.
+- an external HTTP response from a globally routable peer confirms endpoint reachability.
 """
 import ipaddress
 from urllib.error import HTTPError
@@ -53,6 +53,16 @@ def scan_data(address, fetch):
         return dict(error=str(err))
 
 
+def public_peer(value):
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    return address.is_global and not address.is_multicast
+
+
 def probe(url, fetch):
     parts = urlsplit(url)
     host = parts.hostname
@@ -62,15 +72,15 @@ def probe(url, fetch):
         dns = dict(resolver=None, status="ip literal", addresses=[host])
     except ValueError:
         dns = resolve(host.rstrip("."), fetch)
-    public = [a for a in dns["addresses"] if ipaddress.ip_address(a).is_global]
+    public = [a for a in dns["addresses"] if public_peer(a)]
     scans = {a: scan_data(a, fetch) for a in public[:MAX_ADDRESSES]}
     open_on = [a for a, s in scans.items() if port in s.get("ports", [])]
-    if open_on:
-        state = "internet-reachable"
-        evidence = f"Shodan has seen port {port} open on {', '.join(open_on)}"
-    elif public:
+    if public:
         state = "publicly resolvable"
-        evidence = f"public DNS resolves {host} to {', '.join(public)}; no internet scan has seen port {port} open"
+        evidence = f"Public address configured: {host}" if dns["status"] == "ip literal" else (
+            f"Public DNS resolves {host} to {', '.join(public)}")
+        if open_on:
+            evidence += f". Shodan previously observed port {port} on address(es) {', '.join(open_on)}."
     elif dns["status"] in ("resolved", "ip literal", "no address"):
         state = "not public"
         evidence = f"{host} resolves only to non-public addresses" if dns["addresses"] else \
@@ -103,8 +113,12 @@ def assess(declared, probed=None, observation=None):
     if probed:
         evidence.append(probed["evidence"])
     if observation and observation.get("vantage") == "external" and observation.get("http_status") is not None:
-        state = "internet-reachable"
-        evidence.insert(0, f"answered HTTP {observation['http_status']} to a request from an external vantage point")
+        peer = observation.get("peer")
+        if peer and public_peer(peer):
+            state = "internet-reachable"
+            evidence.insert(0, f"External HTTP {observation['http_status']} response from public peer {peer}")
+        else:
+            evidence.insert(0, "External request had no globally routable peer to confirm public reachability")
     if (declared, state) in _MISMATCH:
         priority, detail, action = _MISMATCH[(declared, state)]
         result = check("fail", detail, priority, action)

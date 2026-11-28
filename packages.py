@@ -10,7 +10,9 @@ from urllib.parse import unquote  # noqa: F401  (also used by ledger)
 
 # Package URL types that OSV resolves directly. Others (cocoapods, conan, github) return no data
 # rather than an error, so treating them as assessed would report a false "no advisories".
-LANGUAGE = {"npm", "pypi", "maven", "golang", "nuget", "gem", "cargo", "composer", "hex", "pub", "swift"}
+LANGUAGE = {"npm": "npm", "pypi": "PyPI", "maven": "Maven", "golang": "Go", "nuget": "NuGet",
+            "gem": "RubyGems", "cargo": "crates.io", "composer": "Packagist", "hex": "Hex",
+            "pub": "Pub", "swift": "SwiftURL"}
 OS_FAMILIES = {"deb": {"debian", "ubuntu"}, "apk": {"alpine"}}
 # Component types that describe software or files rather than installable packages.
 NOT_PACKAGES = {"application", "operating-system", "container", "file", "platform", "device",
@@ -141,11 +143,11 @@ def matching_affected(affected, key):
     """Affected entries for this package, so another package's ranges never set the fix."""
     p = parse(key)
     want = osv_name(key)
-    eco = ecosystem(key) if is_os(key) else None
+    eco = ecosystem(key) if is_os(key) else LANGUAGE[p["type"]]
     hits = [a for a in affected if isinstance(a, dict)
             and _same_name((a.get("package") or {}).get("name", ""), want, p["type"])
-            and (eco is None or (a.get("package") or {}).get("ecosystem") == eco)]
-    return hits or [a for a in affected if isinstance(a, dict)]
+            and (a.get("package") or {}).get("ecosystem") == eco]
+    return hits
 
 
 def base(key):

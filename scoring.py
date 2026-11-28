@@ -199,10 +199,28 @@ def _dpkg(a, b):
     return _verrevcmp(ua, ub) or _verrevcmp(ra, rb)
 
 
+_SEMVER = re.compile(r"v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+                     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?")
+
+
+def _semver_key(value):
+    match = _SEMVER.fullmatch(value)
+    if not match:
+        return None
+    prerelease = match[4]
+    identifiers = tuple((0, int(part)) if part.isdigit() else (1, part)
+                        for part in prerelease.split(".")) if prerelease else ()
+    return (int(match[1]), int(match[2]), int(match[3]), prerelease is None, identifiers)
+
+
 def compare(a, b, scheme=""):
     if scheme == "debian":
         result = _dpkg(a, b)
         return (result > 0) - (result < 0)
+    if scheme in {"semver", "npm", "golang", "cargo", "swift"}:
+        left, right = _semver_key(a), _semver_key(b)
+        if left is not None and right is not None:
+            return (left > right) - (left < right)
     ta, tb = _tokens(a, scheme), _tokens(b, scheme)
     for index in range(max(len(ta), len(tb))):
         x = ta[index] if index < len(ta) else _END
@@ -218,31 +236,63 @@ def highest(values, scheme):
 
 
 def fixed_version(affected, installed, scheme):
-    """First fixed version of the affected range that contains the installed version, or None."""
-    later = []
-    for entry in affected:
-        for span in entry.get("ranges") or []:
-            if span.get("type") not in ("ECOSYSTEM", "SEMVER"):
-                continue
-            start, active = None, False
-            for event in span.get("events") or []:
-                if "introduced" in event:
-                    start, active = event["introduced"], True
-                elif active and ("fixed" in event or "last_affected" in event):
-                    after_start = start in (None, "0") or compare(installed, start, scheme) >= 0
-                    if "fixed" in event:
-                        if after_start and compare(installed, event["fixed"], scheme) < 0:
-                            return event["fixed"]
-                        later.append(event["fixed"])
-                    elif after_start and compare(installed, event["last_affected"], scheme) <= 0:
-                        return None
-                    active = False
-                elif "limit" in event:
-                    active = False
-            if active and (start in (None, "0") or compare(installed, start, scheme) >= 0):
-                return None  # affected with no published fix
-    later = [v for v in later if compare(v, installed, scheme) > 0]
-    return min(later, key=cmp_to_key(lambda a, b: compare(a, b, scheme))) if later else None
+    """First published fix boundary outside all affected ranges for this package."""
+    record = {"affected": affected}
+    return next((v for v in upgrade_candidates([record], installed, scheme)
+                 if clears_record(record, v, scheme)), None)
+
+
+def upgrade_candidates(records, installed, scheme):
+    """Consider published fix boundaries above the installed version, including later re-fixes."""
+    candidates = {event["fixed"] for record in records for entry in record.get("affected", [])
+                  for span in entry.get("ranges", []) if span["type"] in ("ECOSYSTEM", "SEMVER")
+                  for event in span["events"] if event.get("fixed")}
+    newer = sorted(v for v in candidates if compare(v, installed, scheme) > 0)
+    return sorted(newer, key=cmp_to_key(lambda a, b: compare(a, b, scheme)))
+
+
+def outside_range(span, target, scheme):
+    """Evaluate a release against the OSV event timeline. Unknown range types cannot clear it."""
+    if span.get("type") not in ("SEMVER", "ECOSYSTEM"):
+        return False
+    if span["type"] == "SEMVER":
+        scheme = "semver"
+    events = span.get("events") or []
+    if not any("introduced" in e for e in events):
+        return False
+    limits = [e["limit"] for e in events if "limit" in e]
+    if limits and all(v != "*" and compare(target, v, scheme) >= 0 for v in limits):
+        return True
+    # The feed may supply unordered events. The latest applicable change determines the state.
+    transitions = []
+    for event in events:
+        if len(event) != 1:
+            return False
+        kind, version = next(iter(event.items()))
+        if kind == "limit":
+            continue
+        if kind not in {"introduced", "fixed", "last_affected"}:
+            return False
+        order = compare(target, version, scheme)
+        if kind == "introduced" and version == "0":
+            continue  # initial state before all versioned transitions
+        if order > 0 or (order == 0 and kind != "last_affected"):
+            transitions.append((version, kind))
+    if not transitions:
+        return not any(e.get("introduced") == "0" for e in events)
+    last = highest([v for v, _ in transitions], scheme)
+    return all(kind != "introduced" for v, kind in transitions if compare(v, last, scheme) == 0)
+
+
+def clears_record(record, target, scheme):
+    entries = record.get("affected") or []
+    for entry in entries:
+        if any(compare(target, v, scheme) == 0 for v in entry.get("versions", [])):
+            return False
+        ranges = entry.get("ranges") or []
+        if not ranges or not all(outside_range(span, target, scheme) for span in ranges):
+            return False
+    return bool(entries)
 
 
 def percent(value):

@@ -35,6 +35,8 @@ def load(inventory_path, data):
             expires = dt.date.fromisoformat(entry["expires"])
         except ValueError:
             raise ValueError(f"{where}: expires must be a date such as 2027-03-31") from None
+        if "covers_kev" in entry and not isinstance(entry["covers_kev"], bool):
+            raise ValueError(f"{where}: covers_kev must be a JSON boolean")
         status = entry.get("status", "accepted")
         if status not in ("accepted", "not_affected"):
             raise ValueError(f"{where}: status must be accepted or not_affected")
@@ -72,7 +74,7 @@ def apply(report, entries, today=None):
         used.add(index)
         label = f"{entry['id']} on {service}"
         expires = dt.date.fromisoformat(entry["expires"])
-        if target.get("kev") and not entry.get("covers_kev"):
+        if target.get("kev") and entry.get("covers_kev") is not True:
             target["acceptance_void"] = "now known exploited (CISA KEV)"
             note("kev", entry, service, f"Acceptance of {label} no longer applies: it is now known exploited (CISA KEV).")
             return False
@@ -170,7 +172,7 @@ def vex(report, service=None):
         if finding.get("summary"):
             item["description"] = finding["summary"]
         if finding.get("fixed"):
-            item["recommendation"] = f"Upgrade to {finding['fixed']} or later."
+            item["recommendation"] = f"Review the reported fix at version {finding['fixed']}."
         vulnerabilities.append(item)
     bom = {"bomFormat": "CycloneDX", "specVersion": "1.6", "serialNumber": f"urn:uuid:{uuid.uuid4()}",
            "version": 1,
